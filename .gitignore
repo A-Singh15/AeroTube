@@ -1,0 +1,22 @@
+# Build output and packages
+/build/
+/dist/
+/out/
+CMakeUserPresets.json
+
+# IDEs
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Python
+__pycache__/
+*.pyc
+
+# Local design sources (assets/ holds what the app uses)
+/AeroTube-Design/
+
+# Test / dev leftovers
+*.dmp
+*.log
