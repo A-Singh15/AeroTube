@@ -1,0 +1,920 @@
+// Self-update from GitHub releases: version compare, release JSON, ranged download, a minimal ZIP reader (stored +
+// deflate, CRC-32), exe verification and the rename swap. See Updater.h.
+// Linux: the release check and the version only (a package manager, Flathub or a new AppImage updates the app);
+// verifyExe / swapExe / downloadAndInstall throw and cleanupAfterUpdate has nothing to do.
+#include "app/Updater.h"
+
+#include "core/Http.h"
+#include "core/I18n.h"
+#include "core/Inflate.h"
+#include "core/Log.h"
+#include "core/Paths.h"
+#include "core/Utf.h"
+#ifdef __ANDROID__
+#include "core/Android.h"
+#endif
+
+#include <nlohmann/json.hpp>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <glib.h>
+#include <cstdlib>
+#include <cwctype>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <mutex>
+#include <utility>
+
+#ifdef _WIN32
+#pragma comment(lib, "version.lib")   // GetFileVersionInfoW / VerQueryValueW
+#pragma comment(lib, "bcrypt.lib")    // SHA-256
+#endif
+
+// Linux: the project version (st_install's compile definition), what the exe's VERSIONINFO says on Windows.
+#if !defined(_WIN32) && !defined(ST_APP_VERSION)
+#define ST_APP_VERSION "0.0.0"
+#endif
+
+namespace st::app::updater {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr char kLatestUrl[] = "https://api.github.com/repos/A-Singh15/AeroTube/releases/latest";
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+bool endsWith(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool isHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+#ifdef _WIN32
+std::string env(const wchar_t* name) {
+    wchar_t buf[2048];
+    const DWORD n = GetEnvironmentVariableW(name, buf, 2048);
+    return n > 0 && n < 2048 ? toUtf8(std::wstring_view(buf, n)) : std::string{};
+}
+#else
+std::string env(const wchar_t* name) {
+    const char* v = std::getenv(toUtf8(name).c_str());
+    return v ? std::string(v) : std::string{};
+}
+#endif
+
+#ifdef _WIN32
+// "Erişim engellendi" (the system message in the user's Windows language) for a Win32 error code.
+std::wstring winError(DWORD code) {
+    wchar_t* msg = nullptr;
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                   nullptr, code, 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+    std::wstring text = n && msg ? std::wstring(msg, n) : i18n::format(L"error {}", static_cast<long long>(code));
+    if (msg) LocalFree(msg);
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ' || text.back() == L'.')) text.pop_back();
+    return text;
+}
+#endif
+
+[[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
+// User-facing failures: the text in the UI language, thrown as UTF-8 (toasted as is).
+[[noreturn]] void fail(std::wstring_view message) { throw std::runtime_error(toUtf8(message)); }
+
+#ifdef _WIN32
+// ---- VERSIONINFO -----------------------------------------------------------------------------------------
+std::string versionString(const fs::path& exe, const wchar_t* key) {
+    DWORD ignored = 0;
+    const DWORD size = GetFileVersionInfoSizeW(exe.c_str(), &ignored);
+    if (!size) return {};
+    std::vector<std::byte> data(size);
+    if (!GetFileVersionInfoW(exe.c_str(), 0, size, data.data())) return {};
+    std::vector<std::wstring> blocks;
+    struct LangCodePage {
+        WORD lang, codePage;
+    };
+    LangCodePage* langs = nullptr;
+    UINT langBytes = 0;
+    if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&langs), &langBytes) && langs)
+        for (UINT i = 0; i < langBytes / sizeof(LangCodePage); ++i)
+            blocks.push_back(std::format(L"{:04x}{:04x}", langs[i].lang, langs[i].codePage));
+    blocks.push_back(L"040904b0");
+    blocks.push_back(L"040904e4");
+    for (const auto& b : blocks) {
+        const std::wstring query = L"\\StringFileInfo\\" + b + L"\\" + key;
+        wchar_t* value = nullptr;
+        UINT len = 0;
+        if (VerQueryValueW(data.data(), query.c_str(), reinterpret_cast<void**>(&value), &len) && value && len > 0)
+            return toUtf8(std::wstring_view(value, wcsnlen(value, len)));
+    }
+    return {};
+}
+#endif
+
+uint32_t rd16(const std::string& s, size_t o) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(s[o])) | static_cast<uint32_t>(static_cast<uint8_t>(s[o + 1])) << 8;
+}
+uint32_t rd32(const std::string& s, size_t o) { return rd16(s, o) | rd16(s, o + 2) << 16; }
+
+std::string readFile(const fs::path& file, uintmax_t maxBytes) {
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(file, ec);
+    if (ec) fail(i18n::format(L"Couldn't read {}.", {file.filename().wstring()}));
+    if (size > maxBytes) fail(L"The package is larger than expected.");
+    std::ifstream f(file, std::ios::binary);
+    std::string data(static_cast<size_t>(size), '\0');
+    if (!f.read(data.data(), static_cast<std::streamsize>(size))) fail(i18n::format(L"Couldn't read {}.", {file.filename().wstring()}));
+    return data;
+}
+
+void writeFile(const fs::path& file, std::string_view data) {
+    std::ofstream f(file, std::ios::binary | std::ios::trunc);
+    f.write(data.data(), static_cast<std::streamsize>(data.size()));
+    f.close();
+    if (f.fail()) fail(i18n::format(L"Couldn't write {}.", {file.filename().wstring()}));
+}
+
+#ifdef _WIN32
+// MoveFileEx with a few retries while an antivirus scanner or the exiting process briefly holds the file.
+bool moveRetry(const fs::path& from, const fs::path& to) {
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD err = GetLastError();
+        if ((err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED && err != ERROR_LOCK_VIOLATION) || attempt >= 9) {
+            SetLastError(err);
+            return false;
+        }
+        Sleep(200);
+    }
+}
+
+bool iequalsW(std::wstring_view a, std::wstring_view b) {
+    return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+#else
+bool iequalsW(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::towupper(static_cast<wint_t>(a[i])) != std::towupper(static_cast<wint_t>(b[i]))) return false;
+    return true;
+}
+#endif
+
+} // namespace
+
+Cancelled::Cancelled() : std::runtime_error(toUtf8(L"Update canceled")) {}   // the same text as the UI's toast
+
+// ---- Versions ---------------------------------------------------------------------------------------------
+
+std::optional<Version> parseVersion(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+    if (!s.empty() && (s.front() == 'v' || s.front() == 'V')) s.remove_prefix(1);
+    if (const auto plus = s.find('+'); plus != std::string_view::npos) s = s.substr(0, plus);   // build metadata
+    Version v;
+    if (const auto dash = s.find('-'); dash != std::string_view::npos) {
+        v.pre = std::string(s.substr(dash + 1));
+        s = s.substr(0, dash);
+        if (v.pre.empty()) return std::nullopt;
+    }
+    int parts[3] = {0, 0, 0};
+    int n = 0;
+    while (!s.empty()) {
+        if (n == 3) return std::nullopt;
+        const auto dot = s.find('.');
+        const std::string_view part = s.substr(0, dot);
+        if (part.empty() || part.size() > 9) return std::nullopt;
+        const auto [p, ec] = std::from_chars(part.data(), part.data() + part.size(), parts[n]);
+        if (ec != std::errc{} || p != part.data() + part.size()) return std::nullopt;
+        ++n;
+        if (dot == std::string_view::npos) break;
+        s.remove_prefix(dot + 1);
+        if (s.empty()) return std::nullopt;   // "1.2."
+    }
+    if (n == 0) return std::nullopt;
+    v.major = parts[0];
+    v.minor = parts[1];
+    v.patch = parts[2];
+    return v;
+}
+
+int compareVersions(std::string_view a, std::string_view b) {
+    const Version va = parseVersion(a).value_or(Version{}), vb = parseVersion(b).value_or(Version{});
+    for (const auto& [x, y] : {std::pair{va.major, vb.major}, std::pair{va.minor, vb.minor}, std::pair{va.patch, vb.patch}})
+        if (x != y) return x < y ? -1 : 1;
+    // A pre-release precedes the release; otherwise compare the dot-separated identifiers (semver §11).
+    if (va.pre.empty() || vb.pre.empty()) return va.pre.empty() == vb.pre.empty() ? 0 : va.pre.empty() ? 1 : -1;
+    std::string_view pa = va.pre, pb = vb.pre;
+    for (;;) {
+        const auto da = pa.find('.'), db = pb.find('.');
+        const std::string_view ia = pa.substr(0, da), ib = pb.substr(0, db);
+        const bool na = !ia.empty() && std::all_of(ia.begin(), ia.end(), [](char c) { return c >= '0' && c <= '9'; });
+        const bool nb = !ib.empty() && std::all_of(ib.begin(), ib.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (na && nb) {
+            if (ia.size() != ib.size()) return ia.size() < ib.size() ? -1 : 1;   // numeric: longer = larger
+            if (ia != ib) return ia < ib ? -1 : 1;
+        } else if (na != nb) {
+            return na ? -1 : 1;   // numeric identifiers have lower precedence
+        } else if (ia != ib) {
+            return ia < ib ? -1 : 1;
+        }
+        const bool ea = da == std::string_view::npos, eb = db == std::string_view::npos;
+        if (ea || eb) return ea == eb ? 0 : ea ? -1 : 1;   // fewer identifiers = lower precedence
+        pa.remove_prefix(da + 1);
+        pb.remove_prefix(db + 1);
+    }
+}
+
+std::string normalizeVersion(std::string_view tag) {
+    if (const auto v = parseVersion(tag)) return std::format("{}.{}.{}{}{}", v->major, v->minor, v->patch, v->pre.empty() ? "" : "-", v->pre);
+    std::string t(tag);
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\r' || t.back() == '\n')) t.pop_back();
+    t.erase(0, t.find_first_not_of(' '));
+    if (!t.empty() && (t[0] == 'v' || t[0] == 'V')) t.erase(0, 1);
+    return t;
+}
+
+#ifdef _WIN32
+std::string fileProductVersion(const fs::path& exe) { return versionString(exe, L"ProductVersion"); }
+std::string fileProductName(const fs::path& exe) { return versionString(exe, L"ProductName"); }
+#else
+// An ELF has no version resource: the running exe's is the build's, any other is unknown.
+std::string fileProductVersion(const fs::path& exe) {
+    std::error_code ec;
+    return fs::equivalent(exe, currentExe(), ec) ? std::string(ST_APP_VERSION) : std::string{};
+}
+std::string fileProductName(const fs::path& exe) {
+    std::error_code ec;
+    return fs::equivalent(exe, currentExe(), ec) ? std::string("AeroTube") : std::string{};
+}
+#endif
+
+#ifdef _WIN32
+fs::path currentExe() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            buf.resize(n);
+            return fs::path(buf);
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+#else
+fs::path currentExe() { return paths::executable(); }
+#endif
+
+const std::string& currentVersion() {
+    static const std::string version = [] {
+        if (std::string o = env(L"AEROTUBE_VERSION_OVERRIDE"); !o.empty()) return normalizeVersion(o);
+#ifdef _WIN32
+        const std::string v = fileProductVersion(currentExe());
+#else
+        const std::string v = ST_APP_VERSION;
+#endif
+        return v.empty() ? std::string("0.0.0") : normalizeVersion(v);
+    }();
+    return version;
+}
+
+// ---- Releases ---------------------------------------------------------------------------------------------
+
+std::vector<std::string> findSha256(std::string_view text) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string_view::npos) end = text.size();
+        const std::string_view line = text.substr(start, end - start);
+        if (lower(line).find("sha256") != std::string::npos) {
+            for (size_t i = 0; i < line.size();) {
+                if (!isHex(line[i])) {
+                    ++i;
+                    continue;
+                }
+                size_t j = i;
+                while (j < line.size() && isHex(line[j])) ++j;
+                if (j - i == 64) out.push_back(lower(line.substr(i, 64)));
+                i = j;
+            }
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+Release parseRelease(std::string_view json) {
+    const auto j = nlohmann::json::parse(json);
+    auto str = [](const nlohmann::json& o, const char* key) {
+        const auto it = o.find(key);
+        return it != o.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    };
+    Release r;
+    r.tag = str(j, "tag_name");
+    if (r.tag.empty()) fail("release: tag_name missing");
+    r.version = normalizeVersion(r.tag);
+    r.name = str(j, "name");
+    r.body = str(j, "body");
+    r.htmlUrl = str(j, "html_url");
+    r.publishedAt = str(j, "published_at");
+    if (const auto it = j.find("assets"); it != j.end() && it->is_array()) {
+        for (const auto& a : *it) {
+            if (!a.is_object()) continue;
+            Asset asset;
+            asset.name = str(a, "name");
+            asset.url = str(a, "browser_download_url");
+            if (const auto s = a.find("size"); s != a.end() && s->is_number_integer()) asset.size = s->get<int64_t>();
+            // GitHub computes "digest": "sha256:<hex>" for every uploaded asset.
+            if (const std::string d = lower(str(a, "digest")); d.size() == 7 + 64 && d.rfind("sha256:", 0) == 0 &&
+                                                               std::all_of(d.begin() + 7, d.end(), isHex))
+                asset.sha256 = d.substr(7);
+            if (!asset.name.empty() && !asset.url.empty()) r.assets.push_back(std::move(asset));
+        }
+    }
+    r.notesSha256 = findSha256(r.body);
+    return r;
+}
+
+const Asset* pickAsset(const Release& r) {
+#ifdef __ANDROID__
+    // Android: the release's APK, AeroTube-<ver>-android.apk (.github/workflows/android.yml), and nothing else.
+    const std::string apk = "aerotube-" + lower(r.version) + "-android.apk";
+    for (const auto& a : r.assets)
+        if (lower(a.name) == apk) return &a;
+    return nullptr;
+#endif
+    const std::string exact = "aerotube-" + lower(r.version) + "-win64.zip";
+    const Asset *zip = nullptr, *exe = nullptr;
+    for (const auto& a : r.assets) {
+        const std::string n = lower(a.name);
+        if (n == exact) return &a;
+        if (n.find("aerotube") == std::string::npos || n.find("arm64") != std::string::npos) continue;
+        // The setup (AeroTube-<ver>-setup.exe) installs, it is not the app: an installed and a portable copy both
+        // update from the portable package (the exe swapped in place).
+        if (n.find("setup") != std::string::npos || n.find("installer") != std::string::npos) continue;
+        if (endsWith(n, ".zip") && (!zip || (n.find("win64") != std::string::npos && lower(zip->name).find("win64") == std::string::npos)))
+            zip = &a;
+        else if (endsWith(n, ".exe") && !exe)
+            exe = &a;
+    }
+    return zip ? zip : exe;
+}
+
+std::string updateUrl() {
+    std::string url = env(L"AEROTUBE_UPDATE_URL");
+    return url.empty() ? std::string(kLatestUrl) : url;
+}
+
+std::string userAgent() { return "AeroTube/" + currentVersion() + " (+https://github.com/A-Singh15/AeroTube)"; }
+
+CheckResult check(std::string_view runningVersion) {
+    const std::string url = updateUrl();
+    http::HttpRequest req;
+    req.url = url;
+    req.headers = {{"User-Agent", userAgent()}, {"Accept", "application/vnd.github+json"}, {"X-GitHub-Api-Version", "2022-11-28"}};
+    http::HttpResponse resp;
+    try {
+        resp = http::send(std::move(req));
+    } catch (const std::exception& e) {
+        ST_LOG_WARN("update", "check {}: {}", url, e.what());
+        fail(L"Couldn't reach GitHub. Check your internet connection.");
+    }
+    if (resp.statusCode == 404) {   // the repository has no (public) release yet
+        ST_LOG_INFO("update", "no published release ({})", url);
+        return {CheckStatus::NoReleases, {}};
+    }
+    if (resp.statusCode == 403 || resp.statusCode == 429) fail(L"GitHub rate limit reached. Try again in a bit.");
+    if (!resp.isSuccessStatusCode()) fail(i18n::format(L"GitHub sent an unexpected response (HTTP {}).", resp.statusCode));
+    CheckResult result;
+    try {
+        result.release = parseRelease(resp.body);
+    } catch (const std::exception& e) {
+        ST_LOG_WARN("update", "release JSON: {}", e.what());
+        fail(L"Couldn't read the release info.");
+    }
+    result.status = compareVersions(result.release.version, runningVersion) > 0 ? CheckStatus::Available : CheckStatus::UpToDate;
+    ST_LOG_INFO("update", "latest release {} (running {}): {}", result.release.version, runningVersion,
+                result.status == CheckStatus::Available ? "update available" : "up to date");
+    return result;
+}
+
+// ---- Download / verify / swap -------------------------------------------------------------------------------
+
+void download(const std::string& url, const fs::path& out, const ProgressFn& progress, const CancelToken& cancel) {
+    constexpr int64_t kChunk = 1 << 20;
+    std::ofstream file(out, std::ios::binary | std::ios::trunc);
+    if (!file) fail(i18n::format(L"Can't write to {}.", {out.parent_path().wstring()}));
+    int64_t done = 0, total = -1;
+    for (int request = 0;; ++request) {
+        if (cancel.isCancellationRequested()) throw Cancelled();
+        if (request > 100000) fail(L"Couldn't finish the download.");
+        http::HttpRequest req;
+        req.url = url;
+        req.headers = {{"User-Agent", userAgent()},
+                       {"Accept", "application/octet-stream"},
+                       {"Accept-Encoding", "identity"},   // byte ranges of the file itself, never of a gzip stream
+                       {"Range", std::format("bytes={}-{}", done, done + kChunk - 1)}};
+        http::HttpResponse resp;
+        try {
+            resp = http::send(std::move(req), cancel);   // the token also aborts a chunk mid-read (every 64 KB)
+        } catch (const std::exception& e) {
+            if (cancel.isCancellationRequested()) throw Cancelled();
+            ST_LOG_WARN("update", "download {} at {}: {}", url, done, e.what());
+            fail(L"The download was interrupted. Check your internet connection.");
+        }
+        if (resp.statusCode == 206) {
+            // Content-Range: bytes <first>-<last>/<total or *>
+            const std::string range = resp.header("Content-Range").value_or("");
+            int64_t first = -1;
+            if (const auto sp = range.find(' '); sp != std::string::npos) {
+                const auto dash = range.find('-', sp);
+                std::from_chars(range.data() + sp + 1, range.data() + (dash == std::string::npos ? range.size() : dash), first);
+            }
+            if (const auto slash = range.find('/'); slash != std::string::npos && range.compare(slash + 1, 1, "*") != 0)
+                std::from_chars(range.data() + slash + 1, range.data() + range.size(), total);
+            if (first != done) fail(L"The server sent an unexpected chunk.");
+            file.write(resp.body.data(), static_cast<std::streamsize>(resp.body.size()));
+            done += static_cast<int64_t>(resp.body.size());
+        } else if (resp.statusCode == 200) {
+            // The server ignores Range: this response is the whole file.
+            if (done > 0) {
+                file.close();
+                file.open(out, std::ios::binary | std::ios::trunc);
+            }
+            file.write(resp.body.data(), static_cast<std::streamsize>(resp.body.size()));
+            done = total = static_cast<int64_t>(resp.body.size());
+        } else if (resp.statusCode == 416 && total >= 0 && done >= total) {
+            break;
+        } else {
+            fail(i18n::format(L"Download failed (HTTP {}).", resp.statusCode));
+        }
+        if (!file) fail(L"Couldn't write the download to disk.");
+        if (progress) progress(done, total);
+        if (total >= 0 ? done >= total : static_cast<int64_t>(resp.body.size()) < kChunk) break;
+        if (resp.body.empty()) fail(L"The server sent an empty response.");
+    }
+    file.close();
+    if (file.fail()) fail(L"Couldn't write the download to disk.");
+}
+
+#ifndef _WIN32
+std::string sha256File(const fs::path& file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) fail(i18n::format(L"Couldn't read {}.", {file.filename().wstring()}));
+    GChecksum* sum = g_checksum_new(G_CHECKSUM_SHA256);
+    std::vector<char> buf(1 << 16);
+    while (f) {
+        f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        if (const auto n = f.gcount(); n > 0) g_checksum_update(sum, reinterpret_cast<const guchar*>(buf.data()), static_cast<gssize>(n));
+    }
+    std::string hex = g_checksum_get_string(sum);   // lowercase
+    g_checksum_free(sum);
+    return hex;
+}
+#else
+std::string sha256File(const fs::path& file) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) fail(L"SHA-256 isn't available.");
+    struct Close {
+        BCRYPT_ALG_HANDLE& a;
+        BCRYPT_HASH_HANDLE& h;
+        ~Close() {
+            if (h) BCryptDestroyHash(h);
+            if (a) BCryptCloseAlgorithmProvider(a, 0);
+        }
+    } close{alg, hash};
+    if (!BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0))) fail(L"SHA-256 isn't available.");
+    std::ifstream f(file, std::ios::binary);
+    if (!f) fail(i18n::format(L"Couldn't read {}.", {file.filename().wstring()}));
+    std::vector<char> buf(1 << 16);
+    while (f) {
+        f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        if (const auto n = f.gcount(); n > 0) BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(n), 0);
+    }
+    UCHAR digest[32];
+    if (!BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof digest, 0))) fail(L"Couldn't compute SHA-256.");
+    std::string hex;
+    for (UCHAR b : digest) hex += std::format("{:02x}", b);
+    return hex;
+}
+
+#endif
+
+uint32_t crc32(const void* data, size_t size, uint32_t crc) {
+    static const auto table = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    crc = ~crc;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) crc = table[(crc ^ p[i]) & 0xff] ^ (crc >> 8);
+    return ~crc;
+}
+
+std::string inflate(std::string_view compressed, size_t expectedSize) {
+    std::string out;
+    try {
+        out = inflateRaw(compressed, expectedSize);   // core/Inflate
+    } catch (const InflateError&) {
+        fail(L"Corrupt package (unreadable deflate data).");
+    }
+    if (out.size() != expectedSize) fail(L"Corrupt package (size doesn't match).");
+    return out;
+}
+
+void extractZipEntry(const fs::path& zip, std::string_view fileName, const fs::path& out) {
+    const std::string data = readFile(zip, 512ull << 20);
+    // End of central directory: the last "PK\5\6" within the trailing 64 KB comment range.
+    if (data.size() < 22) fail(L"Corrupt package (not a ZIP).");
+    size_t eocd = std::string::npos;
+    for (size_t i = data.size() - 22;; --i) {
+        if (rd32(data, i) == 0x06054b50) {
+            eocd = i;
+            break;
+        }
+        if (i == 0 || data.size() - i > 22 + 0xffff) break;
+    }
+    if (eocd == std::string::npos) fail(L"Corrupt package (ZIP directory not found).");
+    const size_t entries = rd16(data, eocd + 10), cdSize = rd32(data, eocd + 12), cdOffset = rd32(data, eocd + 16);
+    if (entries == 0xffff || cdOffset == 0xffffffff) fail(L"ZIP64 packages aren't supported.");
+    if (cdOffset + cdSize > eocd) fail(L"Corrupt package (ZIP directory).");
+
+    struct Entry {
+        size_t local = 0, compressed = 0, size = 0;
+        uint32_t crc = 0, method = 0, flags = 0;
+        size_t depth = 0;
+    };
+    std::optional<Entry> best;
+    const std::wstring wanted = toWide(fileName);
+    size_t p = cdOffset;
+    for (size_t i = 0; i < entries; ++i) {
+        if (p + 46 > eocd || rd32(data, p) != 0x02014b50) fail(L"Corrupt package (ZIP entry).");
+        Entry e;
+        e.flags = rd16(data, p + 8);
+        e.method = rd16(data, p + 10);
+        e.crc = rd32(data, p + 16);
+        e.compressed = rd32(data, p + 20);
+        e.size = rd32(data, p + 24);
+        const size_t nameLen = rd16(data, p + 28), extraLen = rd16(data, p + 30), commentLen = rd16(data, p + 32);
+        e.local = rd32(data, p + 42);
+        if (p + 46 + nameLen > eocd) fail(L"Corrupt package (ZIP entry).");
+        std::string name = data.substr(p + 46, nameLen);
+        std::replace(name.begin(), name.end(), '\\', '/');   // Windows PowerShell 5.1's Compress-Archive writes '\'
+        const auto slash = name.rfind('/');
+        e.depth = static_cast<size_t>(std::count(name.begin(), name.end(), '/'));
+        const std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
+        if (iequalsW(toWide(base), wanted) && (!best || e.depth < best->depth)) best = e;
+        p += 46 + nameLen + extraLen + commentLen;
+    }
+    if (!best) fail(i18n::format(L"{} is missing from the package.", {wanted}));
+    if (best->flags & 1) fail(L"Encrypted ZIP packages aren't supported.");
+    if (best->compressed == 0xffffffff || best->size == 0xffffffff) fail(L"ZIP64 packages aren't supported.");
+    if (best->size > (512ull << 20)) fail(L"The package is larger than expected.");
+    const size_t lh = best->local;
+    if (lh + 30 > data.size() || rd32(data, lh) != 0x04034b50) fail(L"Corrupt package (local ZIP header).");
+    const size_t start = lh + 30 + rd16(data, lh + 26) + rd16(data, lh + 28);
+    if (start + best->compressed > data.size()) fail(L"Corrupt package (missing data).");
+    const std::string_view raw(data.data() + start, best->compressed);
+    std::string content;
+    if (best->method == 0) {
+        if (best->compressed != best->size) fail(L"Corrupt package (size).");
+        content.assign(raw);
+    } else if (best->method == 8) {
+        content = inflate(raw, best->size);
+    } else {
+        fail(i18n::format(L"Unsupported ZIP compression ({}).", static_cast<long long>(best->method)));
+    }
+    if (crc32(content.data(), content.size()) != best->crc) fail(L"Corrupt package (CRC-32 mismatch).");
+    writeFile(out, content);
+}
+
+#ifdef _WIN32
+void verifyExe(const fs::path& exe, std::string_view expectedVersion) {
+    std::ifstream f(exe, std::ios::binary);
+    std::string head(4096, '\0');
+    f.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    bool ok = head.size() >= sizeof dos;
+    if (ok) {
+        std::memcpy(&dos, head.data(), sizeof dos);
+        ok = dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 && static_cast<size_t>(dos.e_lfanew) + sizeof nt <= head.size();
+    }
+    if (ok) {
+        std::memcpy(&nt, head.data() + dos.e_lfanew, sizeof nt);
+        ok = nt.Signature == IMAGE_NT_SIGNATURE && nt.FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 &&
+             nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC && (nt.FileHeader.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) &&
+             !(nt.FileHeader.Characteristics & IMAGE_FILE_DLL) && nt.OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI;
+    }
+    if (!ok) fail(L"The downloaded file isn't a 64-bit Windows app.");
+    if (const std::string name = fileProductName(exe); name != "AeroTube")
+        fail(name.empty() ? std::wstring(L"The downloaded file isn't AeroTube (no product name).")
+                          : i18n::format(L"The downloaded file isn't AeroTube ({}).", {toWide(name)}));
+    const std::string version = fileProductVersion(exe);
+    if (version.empty() || normalizeVersion(version) != normalizeVersion(expectedVersion)) {
+        const std::wstring expected = toWide(normalizeVersion(expectedVersion));
+        fail(version.empty() ? i18n::format(L"The downloaded file's version is unknown; expected {}.", {expected})
+                             : i18n::format(L"The downloaded file is version {}; expected {}.", {toWide(version), expected}));
+    }
+}
+#endif
+
+// ---- Leftover record ----------------------------------------------------------------------------------------
+
+namespace {
+
+std::mutex g_recordMutex;   // the record is read / rewritten from worker threads
+
+fs::path recordPath() { return paths::appData() / L"update-leftovers.txt"; }
+
+#ifdef _WIN32
+bool samePath(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    return iequalsW(a.lexically_normal().wstring(), b.lexically_normal().wstring()) || fs::equivalent(a, b, ec);
+}
+#endif
+
+std::vector<fs::path> readRecordLocked() {
+    std::vector<fs::path> entries;
+    std::ifstream f(recordPath(), std::ios::binary);
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) entries.emplace_back(toWide(line));
+    }
+    return entries;
+}
+
+#ifdef _WIN32
+void writeRecordLocked(const std::vector<fs::path>& entries) {
+    std::error_code ec;
+    if (entries.empty()) {
+        fs::remove(recordPath(), ec);
+        return;
+    }
+    const fs::path tmp = recordPath().wstring() + L".tmp";
+    fs::create_directories(tmp.parent_path(), ec);
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        for (const auto& e : entries) f << toUtf8(e.wstring()) << '\n';
+        f.close();
+        if (f.fail()) fail(L"Couldn't save the update record.");
+    }
+    fs::rename(tmp, recordPath(), ec);   // replaces the old record in one step
+    if (ec) fail(L"Couldn't save the update record.");
+}
+
+// Recorded BEFORE the file exists: if the process dies right after creating it, the next start still knows it is ours.
+void recordLeftover(const fs::path& p) {
+    std::lock_guard lock(g_recordMutex);
+    auto entries = readRecordLocked();
+    if (std::none_of(entries.begin(), entries.end(), [&](const fs::path& e) { return iequalsW(e.wstring(), p.wstring()); })) {
+        entries.push_back(p);
+        writeRecordLocked(entries);
+    }
+}
+
+void forgetLeftover(const fs::path& p) {
+    try {
+        std::lock_guard lock(g_recordMutex);
+        auto entries = readRecordLocked();
+        const auto n = std::erase_if(entries, [&](const fs::path& e) { return iequalsW(e.wstring(), p.wstring()); });
+        if (n) writeRecordLocked(entries);
+    } catch (const std::exception& e) {
+        ST_LOG_WARN("update", "leftover record: {}", e.what());   // a stale entry is harmless: it is re-checked later
+    }
+}
+#endif
+
+// `name` = prefix + digits (or digit groups joined by '-', when `groups`) + suffix, case-insensitive.
+bool numbered(std::wstring_view name, std::wstring_view prefix, std::wstring_view suffix, bool groups) {
+    if (name.size() <= prefix.size() + suffix.size() || !iequalsW(name.substr(0, prefix.size()), prefix) ||
+        !iequalsW(name.substr(name.size() - suffix.size()), suffix))
+        return false;
+    const std::wstring_view mid = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+    return mid.front() != L'-' && mid.back() != L'-' &&
+           std::all_of(mid.begin(), mid.end(), [&](wchar_t c) { return (c >= L'0' && c <= L'9') || (groups && c == L'-'); });
+}
+
+} // namespace
+
+std::vector<fs::path> recordedLeftovers() {
+    std::lock_guard lock(g_recordMutex);
+    return readRecordLocked();
+}
+
+bool isUpdaterFileName(const fs::path& name) {
+    const std::wstring n = name.filename().wstring();
+    return iequalsW(n, L"AeroTube.old.exe") || numbered(n, L"AeroTube.old-", L".exe", false) ||
+           numbered(n, L"AeroTube.new-", L".exe", true) || numbered(n, L"AeroTube.update-", L".zip", true);
+}
+
+#ifdef _WIN32
+fs::path swapExe(const fs::path& target, const fs::path& replacement) {
+    // The previous exe is parked under the first free name; existing files (a user's own AeroTube.old.exe, a leftover
+    // still in use) are never deleted or overwritten here.
+    const fs::path dir = target.parent_path();
+    fs::path old;
+    for (int n = 1; n < 1000 && old.empty(); ++n) {
+        const fs::path candidate = dir / (n == 1 ? std::wstring(L"AeroTube.old.exe") : std::format(L"AeroTube.old-{}.exe", n));
+        std::error_code ec;
+        if (!fs::exists(candidate, ec) && !ec) old = candidate;
+    }
+    if (old.empty()) fail(L"Couldn't find a free file name for the old version.");
+    recordLeftover(old);
+    if (!moveRetry(target, old)) {
+        const DWORD err = GetLastError();
+        forgetLeftover(old);
+        fail(i18n::format(L"Couldn't rename AeroTube.exe ({}).", {winError(err)}));
+    }
+    if (!moveRetry(replacement, target)) {
+        const DWORD err = GetLastError();
+        if (!moveRetry(old, target)) {
+            const DWORD rollbackErr = GetLastError();
+            ST_LOG_ERROR("update", "swap failed ({}) and the rollback failed too ({})", toUtf8(winError(err)),
+                         toUtf8(winError(rollbackErr)));
+            forgetLeftover(old);   // it is the only copy of the app now: never delete it
+            fail(i18n::format(L"Couldn't put the new version in place or restore the old one: rename {} to {}.",
+                              {old.filename().wstring(), target.filename().wstring()}));
+        }
+        forgetLeftover(old);
+        ST_LOG_WARN("update", "swap failed ({}), original restored", toUtf8(winError(err)));
+        fail(i18n::format(L"Couldn't put the new version in place ({}); the current version was kept.", {winError(err)}));
+    }
+    ST_LOG_INFO("update", "swapped {} (previous exe parked as {})", toUtf8(target.wstring()), toUtf8(old.filename().wstring()));
+    return old;
+}
+
+void downloadAndInstall(const Release& release, const fs::path& target, const ProgressFn& progress, const CancelToken& cancel) {
+    const Asset* asset = pickAsset(release);
+    if (!asset) fail(L"This release has no Windows package.");
+    const fs::path dir = target.parent_path();
+    const bool zip = endsWith(lower(asset->name), ".zip");
+    // Everything is written next to the target (the final rename stays on one volume: atomic, no copy), under unique
+    // names created here with CREATE_NEW: a file someone keeps next to the exe is never overwritten or deleted.
+    const std::wstring tag = std::format(L"{}-{}", GetCurrentProcessId(), GetTickCount64());
+    const fs::path fresh = dir / (L"AeroTube.new-" + tag + L".exe");
+    const fs::path downloaded = zip ? dir / (L"AeroTube.update-" + tag + L".zip") : fresh;
+    std::vector<fs::path> created;
+    auto removeTemp = [&] {
+        for (const auto& p : created) {
+            std::error_code ec;
+            if (!fs::exists(p, ec) || fs::remove(p, ec)) forgetLeftover(p);   // else: the next start retries
+        }
+        created.clear();
+    };
+    auto create = [&](const fs::path& p) {
+        recordLeftover(p);
+        const HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            forgetLeftover(p);
+            fail(i18n::format(L"Can't write to AeroTube's folder ({}). You can download the new version from GitHub manually.",
+                              {dir.wstring()}));
+        }
+        CloseHandle(h);
+        created.push_back(p);
+    };
+    try {
+        create(downloaded);   // also proves the folder is writable before anything is downloaded
+        if (zip) create(fresh);
+        ST_LOG_INFO("update", "downloading {} ({} bytes) from {}", asset->name, asset->size, asset->url);
+        download(asset->url, downloaded, progress, cancel);
+        const std::string hash = sha256File(downloaded);
+        if (!asset->sha256.empty() && hash != asset->sha256) fail(L"The downloaded file's SHA-256 hash doesn't match the one on GitHub.");
+        if (!release.notesSha256.empty() && std::find(release.notesSha256.begin(), release.notesSha256.end(), hash) == release.notesSha256.end())
+            fail(L"The downloaded file's SHA-256 hash doesn't match the one in the release notes.");
+        if (cancel.isCancellationRequested()) throw Cancelled();
+        if (zip) {
+            extractZipEntry(downloaded, "AeroTube.exe", fresh);
+            std::error_code ec;
+            if (fs::remove(downloaded, ec)) {
+                forgetLeftover(downloaded);
+                std::erase(created, downloaded);
+            }
+        }
+        verifyExe(fresh, release.version);
+        if (cancel.isCancellationRequested()) throw Cancelled();
+        swapExe(target, fresh);
+    } catch (...) {
+        removeTemp();
+        throw;
+    }
+    // `fresh` is the target now; only a zip that could not be deleted above stays recorded.
+    std::erase(created, fresh);
+    forgetLeftover(fresh);
+    removeTemp();
+}
+
+bool cleanupAfterUpdate(const fs::path& exe, int timeoutMs) {
+    // A snapshot: files an update started meanwhile records (and still uses) are not this cleanup's business.
+    std::vector<fs::path> todo;
+    try {
+        todo = recordedLeftovers();
+    } catch (const std::exception& e) {
+        ST_LOG_WARN("update", "leftover record: {}", e.what());
+    }
+    if (todo.empty()) return false;
+    bool removed = false;
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(std::max(0, timeoutMs));
+    for (;;) {
+        std::vector<fs::path> pending;
+        for (const auto& p : todo) {
+            if (samePath(p, exe)) continue;   // someone runs the parked exe: keep it (and its record) for now
+            if (!isUpdaterFileName(p)) {      // never delete a name the updater does not create
+                forgetLeftover(p);
+                continue;
+            }
+            if (DeleteFileW(p.c_str())) {
+                removed = true;
+                forgetLeftover(p);
+                continue;
+            }
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) forgetLeftover(p);
+            else pending.push_back(p);   // the previous process is still exiting
+        }
+        todo = std::move(pending);
+        if (todo.empty() || GetTickCount64() >= deadline) {
+            if (!todo.empty()) ST_LOG_WARN("update", "{} update leftover(s) still in use, retried at the next start", todo.size());
+            else if (removed) ST_LOG_INFO("update", "removed the leftovers of an update");
+            return removed;
+        }
+        Sleep(500);
+    }
+}
+#else
+// Linux: no in-app install (see the top); the About page never offers it. Android: no exe either; the APK goes to the
+// system's package installer (below).
+void verifyExe(const fs::path&, std::string_view) { fail(std::string("in-app update is not available on Linux")); }
+fs::path swapExe(const fs::path&, const fs::path&) { fail(std::string("in-app update is not available on Linux")); }
+#ifdef __ANDROID__
+namespace {
+fs::path apkPath() { return paths::cacheDir() / "update.apk"; }
+} // namespace
+
+// The APK into the cache, checked against the asset's digest and the notes' sha256 lines as on Windows, then handed to
+// MainActivity.installApk (a PackageInstaller session): Android asks the user, checks that the APK is signed with the
+// installed app's key and replaces the app, which stops this process. `target` (an exe) means nothing here.
+void downloadAndInstall(const Release& release, const fs::path&, const ProgressFn& progress, const CancelToken& cancel) {
+    const Asset* asset = pickAsset(release);
+    if (!asset) fail(L"This release has no Android package.");
+    const fs::path apk = apkPath();
+    std::error_code ec;
+    fs::create_directories(apk.parent_path(), ec);
+    try {
+        writeFile(apk, {});
+        ST_LOG_INFO("update", "downloading {} ({} bytes) from {}", asset->name, asset->size, asset->url);
+        download(asset->url, apk, progress, cancel);
+        const std::string hash = sha256File(apk);
+        if (!asset->sha256.empty() && hash != asset->sha256) fail(L"The downloaded file's SHA-256 hash doesn't match the one on GitHub.");
+        if (!release.notesSha256.empty() && std::find(release.notesSha256.begin(), release.notesSha256.end(), hash) == release.notesSha256.end())
+            fail(L"The downloaded file's SHA-256 hash doesn't match the one in the release notes.");
+        if (cancel.isCancellationRequested()) throw Cancelled();
+        JNIEnv* env = android::env();
+        jstring path = android::newString(env, apk.string());
+        const std::string error = android::callString("installApk", "(Ljava/lang/String;)Ljava/lang/String;", path);
+        env->DeleteLocalRef(path);
+        if (!error.empty()) fail(std::string(error));
+    } catch (...) {
+        fs::remove(apk, ec);
+        throw;
+    }
+}
+
+// The installed update's APK (or a refused one): it served its purpose.
+bool cleanupAfterUpdate(const fs::path&, int) {
+    std::error_code ec;
+    return fs::remove(apkPath(), ec);
+}
+#else
+void downloadAndInstall(const Release&, const fs::path&, const ProgressFn&, const CancelToken&) {
+    fail(std::string("in-app update is not available on Linux"));
+}
+bool cleanupAfterUpdate(const fs::path&, int) { return false; }
+#endif
+#endif
+
+} // namespace st::app::updater
