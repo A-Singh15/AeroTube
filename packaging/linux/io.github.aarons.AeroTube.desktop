@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=AeroTube
+GenericName=Music Player
+Comment=The YouTube Music catalog and your own library
+Icon=io.github.aarons.AeroTube
+Exec=aerotube %U
+TryExec=aerotube
+Terminal=false
+StartupNotify=true
+StartupWMClass=aerotube
+SingleMainWindow=true
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;spotify;youtube;lyrics;podcast;radio;playlist;
+MimeType=x-scheme-handler/aerotube;

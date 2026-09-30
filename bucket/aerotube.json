@@ -1,0 +1,34 @@
+{
+    "version": "0.17.0",
+    "description": "Your Spotify library, played from YouTube, in a fast native Windows app.",
+    "homepage": "https://github.com/A-Singh15/AeroTube",
+    "license": "BSD-4-Clause",
+    "notes": [
+        "Settings, library and caches live in %LOCALAPPDATA%\\AeroTube (kept across updates and uninstall).",
+        "Downloads go to Music\\AeroTube. Update with 'scoop update aerotube'."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/A-Singh15/AeroTube/releases/download/v0.17.0/AeroTube-0.17.0-win64.zip",
+            "hash": "3e6600097e04ec74d68c0535a9769b26e51ae867c221ffcbaff9321415921f51"
+        }
+    },
+    "bin": "AeroTube.exe",
+    "shortcuts": [
+        [
+            "AeroTube.exe",
+            "AeroTube"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/A-Singh15/AeroTube/releases/download/v$version/AeroTube-$version-win64.zip"
+            }
+        },
+        "hash": {
+            "url": "$url.sha256"
+        }
+    }
+}
