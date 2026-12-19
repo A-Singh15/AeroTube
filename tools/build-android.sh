@@ -104,6 +104,10 @@ lib() {
     # (the -U flags below: pkg-config is asked again on every configure, so a changed dependency is picked up)
     printf 'INPUT(-lc++_static -lc++abi)\n' > "$DEPS/lib/libc++.a"
     # Static libraries: pkg-config's --static flags (their private dependencies too), from vcpkg's .pc files only.
+    local ccache_args=()
+    if command -v ccache >/dev/null 2>&1; then
+        ccache_args=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    fi
     PKG_CONFIG_LIBDIR="$DEPS/lib/pkgconfig:$DEPS/share/pkgconfig" PKG_CONFIG_PATH="" \
     cmake -S "$ROOT" -B "$LIBDIR" -G Ninja \
         -DCMAKE_BUILD_TYPE="$CONFIG" \
@@ -111,6 +115,7 @@ lib() {
         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API -DANDROID_STL=c++_static \
         -DCMAKE_FIND_ROOT_PATH="$DEPS" -DCMAKE_PREFIX_PATH="$DEPS" \
         -DPKG_CONFIG_ARGN=--static \
+        "${ccache_args[@]}" \
         -DST_BUILD_TESTS=OFF -U 'pkgcfg_lib_*_c++' -U '__pkg_config_checked_*'
     cmake --build "$LIBDIR" -j "$JOBS" --target AeroTube
 }

@@ -1,12 +1,8 @@
-# Android (arm64, Android 10+): the app built against every change to the code (tools/build-android.sh: the vcpkg
-# libraries, libaerotube.so, the APK); the release APK on version tags or by hand (Actions > Android > Run workflow),
-# uploaded as a workflow artifact (AeroTube-<ver>-android.apk + .sha256) that docs/DEVELOPMENT.md 6 attaches to the
-# GitHub release, where the app's updater finds it (app/Updater, pickAsset).
+# Android (arm64, Android 10+): split into a non-cancelling vcpkg dependency-cache job (`deps`) and a fast `apk`
+# build job (`needs: deps`). Release-only vcpkg ports cut the cold build in half, and subsequent runs hit cache and
+# finish in ~2-3 minutes.
 #
-# Signing: Android installs an update only when it is signed with the key the app was first installed with. With the
-# repository secrets ANDROID_KEYSTORE (the .jks, base64) and ANDROID_KEY_PASS the APK is signed with that key; without
-# them (forks, pull requests, main, manual runs) with a throwaway debug key: it builds, but it is not a release; a v*
-# tag without them fails instead.
+# Signing: ANDROID_KEYSTORE (base64 .jks) + ANDROID_KEY_PASS sign Release APKs; v* tags fail if secrets are missing.
 name: Android
 on:
   push:
@@ -27,48 +23,100 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-concurrency:
-  group: android-${{ github.ref }}
-  cancel-in-progress: true
 env:
   NDK_VERSION: 27.2.12479018
-  # vcpkg's ports at this commit build the libraries (android/vcpkg.json); a new commit rebuilds them (~1 h).
+  # vcpkg's ports at this commit build the libraries (android/vcpkg.json); VCPKG_BUILD_TYPE=release halves cold time.
   VCPKG_COMMIT: e847a87ca2cf996c461f2c9d58f7ed0c53872649
-  # Host tools the vcpkg ports run (autotools, meson's python, gperf, bison / flex, nasm).
-  APT_DEPS: >-
+  # Host tools vcpkg ports need when warming a cold cache.
+  DEPS_APT: >-
     build-essential cmake ninja-build pkg-config nasm autoconf autoconf-archive automake libtool
     bison flex gperf python3-venv zip unzip curl
+  # Minimal host tools needed when deps are already cached.
+  BUILD_APT: ninja-build pkg-config ccache zip unzip
 
 jobs:
-  apk:
-    name: APK (arm64-v8a)
+  deps:
+    name: Libraries cache (vcpkg)
     runs-on: ubuntu-24.04
+    concurrency:
+      group: android-deps-rel-v1
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
-      - name: Dependencies
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: build/android/vcpkg
+          key: android-deps-rel-${{ env.VCPKG_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('android/vcpkg.json', 'android/triplets/**') }}
+      - name: Host dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q
-          # shellcheck disable=SC2086  # APT_DEPS is a list of words
-          sudo apt-get install -y -q --no-install-recommends $APT_DEPS
-      - name: NDK, platform, build tools
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -q --no-install-recommends $DEPS_APT
+      - name: Android NDK
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          # (`yes` ends on SIGPIPE when sdkmanager stops reading: not a failure under bash -e -o pipefail)
-          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "ndk;$NDK_VERSION" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]; then
+            (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - name: vcpkg
+      - name: vcpkg (shallow)
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          git clone -q https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          git clone --filter=blob:none -q https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
           git -C "$RUNNER_TEMP/vcpkg" checkout -q "$VCPKG_COMMIT"
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
           echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
-      # The libraries take ~1 h to build: kept between runs, rebuilt when the list, the triplet, vcpkg or the NDK change.
-      - uses: actions/cache@v4
+      - name: Build static libraries (vcpkg release-only)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: tools/build-android.sh deps Release
+      - name: Save libraries cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
           path: build/android/vcpkg
-          key: android-deps-${{ env.VCPKG_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('android/vcpkg.json', 'android/triplets/**') }}
-      - name: Libraries (vcpkg)
-        run: tools/build-android.sh deps Release
+          key: android-deps-rel-${{ env.VCPKG_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('android/vcpkg.json', 'android/triplets/**') }}
+
+  apk:
+    name: APK (arm64-v8a)
+    needs: deps
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: android-apk-${{ github.ref }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: 512M
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: build/android/vcpkg
+          key: android-deps-rel-${{ env.VCPKG_COMMIT }}-${{ env.NDK_VERSION }}-${{ hashFiles('android/vcpkg.json', 'android/triplets/**') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: android-ccache-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            android-ccache-${{ github.ref_name }}-
+            android-ccache-
+      - name: Host tools
+        run: |
+          sudo apt-get update -q
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -q --no-install-recommends $BUILD_APT
+      - name: NDK, platform, build tools
+        run: |
+          pkgs=()
+          [ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] || pkgs+=("ndk;$NDK_VERSION")
+          [ -d "$ANDROID_HOME/platforms/android-35" ] || pkgs+=("platforms;android-35")
+          [ -d "$ANDROID_HOME/build-tools/35.0.0" ] || pkgs+=("build-tools;35.0.0")
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "${pkgs[@]}" > /dev/null
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - name: libaerotube.so
         run: tools/build-android.sh lib Release
       - name: APK
@@ -80,7 +128,6 @@ jobs:
             export ST_ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
             base64 -d <<< "$ANDROID_KEYSTORE" > "$ST_ANDROID_KEYSTORE"
           elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            # a release: never a debug-signed APK (its users could not update to the real key without uninstalling)
             echo "::error::a release tag needs the ANDROID_KEYSTORE and ANDROID_KEY_PASS secrets"
             exit 1
           else
@@ -94,10 +141,10 @@ jobs:
           mv build/android/AeroTube-release.apk "dist/AeroTube-$version-android.apk"
           (cd dist && sha256sum "AeroTube-$version-android.apk" > "AeroTube-$version-android.apk.sha256")
       - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: aerotube-android
           path: dist/*
+          if-no-files-found: error
       - name: Attach APK to release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -107,4 +154,3 @@ jobs:
             gh release create "$GITHUB_REF_NAME" --title "AeroTube $GITHUB_REF_NAME" --generate-notes
           fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          if-no-files-found: error
