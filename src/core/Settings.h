@@ -53,7 +53,7 @@ struct Settings {
 
     // Appearance
     AccentMode accentMode = AccentMode::Dynamic;
-    std::string fixedAccent = "#DDFF47";
+    std::string fixedAccent = "#1BDBBB";
     ThemeMode theme = ThemeMode::Dark;   // settings.json "theme": "dark" | "light" | "system" (was bool "lightTheme")
     bool grain = true;
     bool reduceMotion = false;
@@ -68,7 +68,7 @@ struct Settings {
     bool compactLists = false;           // "Liste yoğunluğu": Sıkı = lower track rows (app/Display)
     bool micaBackdrop = false;           // Windows 11 Mica behind the main window (ui::Window::setBackdrop)
     // Theme studio (app/ThemeStudio): the theme each mode uses (a preset id or "user:<file>"), corners, the UI font.
-    std::string themeDark = "dark";
+    std::string themeDark = "aerosi";
     std::string themeLight = "light";
     // "Köşe yuvarlaklığı", 0..16 px (gfx/Corners.h). Files from before it hold "cornerStyle" sharp / default / round:
     // read as 0 / 2 / 8 (cornerRadiusFromStyle), written back as "cornerRadius".

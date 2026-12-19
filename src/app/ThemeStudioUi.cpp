@@ -318,8 +318,8 @@ private:
     bool fromText_ = false;
 };
 
-// Suggested accents (Volt, Kor, Buz, Fuşya, Kehribar, Nane, Lavanta, Gül).
-constexpr uint32_t kSuggested[] = {0xDDFF47, 0xFF5C3A, 0x7CE0FF, 0xFF4FA3, 0xFFB547, 0x5EE6B0, 0xA78BFA, 0xF4A4B8};
+// Suggested accents (Aerosi, Aqua, Volt, Coral, Sky, Fuchsia, Amber, Mint).
+constexpr uint32_t kSuggested[] = {0x1BDBBB, 0x00FFEE, 0xDDFF47, 0xFF5C3A, 0x7CE0FF, 0xFF4FA3, 0xFFB547, 0x5EE6B0};
 
 // A row of color circles; Left / Right move the keyboard cursor, Enter / Space pick.
 class SwatchRow : public ui::Widget {

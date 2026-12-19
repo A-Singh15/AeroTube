@@ -1,0 +1,83 @@
+{
+  "$schema": "aerotube-theme/1",
+  "name": "Aerosi",
+  "base": "dark",
+  "note": "Deep forest-teal surfaces with vibrant aqua-cyan ink and turquoise accents.",
+  "keys": {
+    "background": "#081512",
+    "surface": "#0C221F",
+    "text": "#00FFEE",
+    "outline": "#00FFD9",
+    "accent": "#1BDBBB"
+  },
+  "color": {
+    "bg": {
+      "base": "#081512",
+      "raised": "#0C221F",
+      "overlay": "#182D2A",
+      "sunken": "#050D0C",
+      "elevated": "#223633"
+    },
+    "fg": {
+      "primary": "#00FFEE",
+      "secondary": "#03A69B",
+      "tertiary": "#05776F",
+      "disabled": "#065650",
+      "inverse": "#081512"
+    },
+    "hairline": {
+      "subtle": "rgba(0,255,217,0.06)",
+      "default": "rgba(0,255,217,0.1)",
+      "strong": "rgba(0,255,217,0.16)",
+      "control": "rgba(0,255,217,0.2)"
+    },
+    "accent": {
+      "base": "#1BDBBB"
+    },
+    "overlay": {
+      "hover": "rgba(0,255,238,0.05)",
+      "pressed": "rgba(0,255,238,0.09)",
+      "selected": "rgba(0,255,238,0.06)",
+      "scrim": "rgba(8,21,18,0.55)",
+      "scrimHeavy": "rgba(8,21,18,0.8)"
+    },
+    "status": {
+      "error": "#FF8080",
+      "warning": "#FFC857",
+      "success": "#7FE3AA",
+      "info": "#84D2FF",
+      "youtube": "#FF6B6B"
+    },
+    "skeleton": {
+      "base": "rgba(0,255,238,0.06)",
+      "shine": "rgba(0,255,238,0.12)"
+    },
+    "chrome": {
+      "captionHover": "rgba(0,255,238,0.08)",
+      "closeHover": "#C42B1C",
+      "closeHoverFg": "#FFFFFF"
+    }
+  },
+  "effects": {
+    "cardHoverShadow": {
+      "color": "#000000",
+      "opacity": 0.45
+    },
+    "menuShadow": {
+      "color": "#000000",
+      "opacity": 0.55
+    },
+    "dialogShadow": {
+      "color": "#000000",
+      "opacity": 0.6
+    },
+    "toastShadow": {
+      "color": "#000000",
+      "opacity": 0.5
+    },
+    "nowPlayingArtShadow": {
+      "color": "#000000",
+      "opacity": 0.5
+    }
+  }
+}

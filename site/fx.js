@@ -19,7 +19,7 @@
   var onScreen = function (r, vh, m) { m = m || 0; return r.bottom > -m && r.top < vh + m; };
 
   // ---- the accent, as the canvas needs it (rgb), refreshed now and then (a swatch changes it) ----
-  var accent = [221, 255, 71];
+  var accent = [27, 219, 187];
   function readAccent() {
     var probe = readAccent.el || (readAccent.el = doc.createElement("i"));
     if (!probe.parentNode) { probe.style.cssText = "position:absolute;width:0;height:0;color:var(--accent)"; doc.body.appendChild(probe); }
@@ -53,7 +53,7 @@
   var W = 0, H = 0, dpr = 1, horizon = 0, floorY = 0, cx = 0, SPAN = 0, heroVisible = true;
   var ROWS = 40, BINS = 96, DZ = 0.2, rows = [], phase = 0, songT = 0;
   var BEAT = 60 / 118, RPS = 7.5;
-  var BG = "rgb(15,13,11)";
+  var BG = "rgb(8,21,18)";
   var heroPtr = { x: 0.5, tx: 0.5, k: 0, tk: 0 };
 
   function hash(n) { var x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }

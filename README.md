@@ -1,15 +1,15 @@
 <div align="center">
 
-<img src="assets/logo/logo-mark.svg" width="84" alt="AeroTube logo" />
+<img src="assets/logo/app-icon.svg" width="92" alt="AeroTube logo" />
 
 # AeroTube
 
 **Fast, native C++20 music player for macOS, Android, Linux, and Windows.**
 
-[![Release](https://img.shields.io/github/v/release/A-Singh15/AeroTube?style=flat-square&color=DDFF47&labelColor=0F0D0B)](https://github.com/A-Singh15/AeroTube/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS%20%7C%20Android%20%7C%20Linux%20%7C%20Windows-DDFF47?style=flat-square&labelColor=0F0D0B)](https://github.com/A-Singh15/AeroTube/releases)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-DDFF47?style=flat-square&labelColor=0F0D0B)](docs/DEVELOPMENT.md)
-[![License](https://img.shields.io/badge/license-BSD--4--Clause-DDFF47?style=flat-square&labelColor=0F0D0B)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/A-Singh15/AeroTube?style=flat-square&color=1BDBBB&labelColor=081512)](https://github.com/A-Singh15/AeroTube/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS%20%7C%20Android%20%7C%20Linux%20%7C%20Windows-1BDBBB?style=flat-square&labelColor=081512)](https://github.com/A-Singh15/AeroTube/releases)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-1BDBBB?style=flat-square&labelColor=081512)](docs/DEVELOPMENT.md)
+[![License](https://img.shields.io/badge/license-BSD--4--Clause-1BDBBB?style=flat-square&labelColor=081512)](LICENSE)
 
 [**Releases**](https://github.com/A-Singh15/AeroTube/releases/latest) ·
 [**Website**](https://a-singh15.github.io/AeroTube/) ·

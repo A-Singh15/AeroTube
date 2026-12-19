@@ -284,6 +284,7 @@ void select(const std::string& id) {
 std::wstring displayName(const gfx::ThemeSpec& t) {
     const std::string& id = t.id;
     if (id == "dark") return L"Dark";
+    if (id == "aerosi") return L"Aerosi";
     if (id == "light") return L"Light";
     if (id == "amoled") return L"AMOLED";   // a display technology: the same in every language
     if (id == "nord") return L"Nordic";
@@ -315,7 +316,7 @@ void endPreview() {
 
 // ---- Accent / corners / font -------------------------------------------------------------------------------------
 
-gfx::Color fixedAccent() { return gfx::parseColor(Settings::get().fixedAccent.c_str(), gfx::Color::rgb(0xDDFF47)); }
+gfx::Color fixedAccent() { return gfx::parseColor(Settings::get().fixedAccent.c_str(), gfx::Color::rgb(0x1BDBBB)); }
 
 void setAccentMode(AccentMode mode) {
     auto& s = Settings::get();

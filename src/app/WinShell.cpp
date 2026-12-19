@@ -356,7 +356,7 @@ std::vector<uint32_t> renderGlyph(std::string_view name, int px, uint32_t rgb) {
 std::vector<uint32_t> renderAppIcon(int px, uint32_t rgb) {
     if (px <= 0 || px > 256) return {};
     // The mark's shapes, its accent swapped, on the app icon's tile (AeroTube-Design/logo/app-icon: a 512 square with
-    // radius 16 in #0F0D0B, the 64-unit mark at 64,64 scaled 6x).
+    // radius 112 in #081512, the 64-unit mark at 64,64 scaled 6x).
     const std::string_view mark = res::load(L"logo/logo-mark.svg");
     const size_t open = mark.find("<svg");
     const size_t start = open == std::string_view::npos ? open : mark.find('>', open);
@@ -366,10 +366,10 @@ std::vector<uint32_t> renderAppIcon(int px, uint32_t rgb) {
     const std::string from = std::format("#{:06X}", kLogoAccent), to = std::format("#{:06X}", rgb & 0xFFFFFF);
     for (size_t at = 0; (at = inner.find(from, at)) != std::string::npos; at += to.size()) inner.replace(at, from.size(), to);
     const std::string svg = std::format(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{0}\" height=\"{0}\" viewBox=\"0 0 512 512\">"
-        "<rect width=\"512\" height=\"512\" rx=\"112\" fill=\"#0F0D0B\"></rect>"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{0}\" height=\"{0}\" viewBox=\"0 0 512 512\" fill-rule=\"evenodd\">"
+        "<rect x=\"16\" y=\"16\" width=\"480\" height=\"480\" rx=\"112\" fill=\"#081512\" stroke=\"{2}\" stroke-opacity=\"0.58\" stroke-width=\"14\"></rect>"
         "<g transform=\"translate(64 64) scale(6)\">{1}</g></svg>",
-        px, inner);
+        px, inner, to);
     // Icons take straight alpha: undo the premultiplication.
     std::vector<uint32_t> argb(static_cast<size_t>(px) * px);
     const bool ok = rasterizeSvg(svg, px, [&](const BYTE* pixels, size_t stride) {

@@ -28,7 +28,7 @@ constexpr const char* kMenuPath = "/MenuBar";
 constexpr const char* kItemIface = "org.kde.StatusNotifierItem";
 constexpr const char* kMenuIface = "com.canonical.dbusmenu";
 constexpr const char* kWatcher = "org.kde.StatusNotifierWatcher";
-constexpr uint32_t kLogoAccent = 0xDDFF47;
+constexpr uint32_t kLogoAccent = 0x1BDBBB;
 
 constexpr const char* kIntrospection = R"XML(<node>
   <interface name="org.kde.StatusNotifierItem">

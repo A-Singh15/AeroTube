@@ -13,10 +13,11 @@ namespace fs = std::filesystem;
 
 const std::vector<BuiltinTheme>& builtinThemes() {
     static const std::vector<BuiltinTheme> list = {
-        {"dark", L"tokens/tokens.dark.json", false},  {"amoled", L"themes/amoled.json", false},
-        {"nord", L"themes/nord.json", false},         {"sepia", L"themes/sepia.json", false},
-        {"graphite", L"themes/graphite.json", false}, {"light", L"tokens/tokens.light.json", true},
-        {"pastel", L"themes/pastel.json", true},      {"snow", L"themes/snow.json", true},
+        {"dark", L"tokens/tokens.dark.json", false},  {"aerosi", L"themes/aerosi.json", false},
+        {"amoled", L"themes/amoled.json", false},     {"nord", L"themes/nord.json", false},
+        {"sepia", L"themes/sepia.json", false},       {"graphite", L"themes/graphite.json", false},
+        {"light", L"tokens/tokens.light.json", true}, {"pastel", L"themes/pastel.json", true},
+        {"snow", L"themes/snow.json", true},
     };
     return list;
 }

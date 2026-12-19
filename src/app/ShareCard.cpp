@@ -422,8 +422,8 @@ float drawMark(Canvas& c, CardContext& ctx, Point at, float height, Color text, 
     const float tw = std::ceil(ctx.measure(name, word, 10000).w);
     const float gap = height * 0.45f, total = height + gap + tw;
     const float x = alignRight ? at.x - total : at.x;
-    // The logo's own accent (#DDFF47, winshell::kLogoAccent) swapped for the card's.
-    c.iconRecolored("logo/logo-mark", {x, at.y - height * 0.5f, height, height}, Color::rgb(0xDDFF47), accent);
+    // The logo's own accent (#1BDBBB, winshell::kLogoAccent) swapped for the card's.
+    c.iconRecolored("logo/logo-mark", {x, at.y - height * 0.5f, height, height}, Color::rgb(0x1BDBBB), accent);
     ctx.text(c, name, word, {x + height + gap, at.y - height, tw + 2, height * 2}, text, gfx::TextAlign::Leading, gfx::VAlign::Center);
     return total;
 }
