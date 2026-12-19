@@ -86,7 +86,6 @@ jobs:
       group: android-apk-${{ github.ref }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
       CCACHE_MAXSIZE: 512M
     steps:
       - uses: actions/checkout@v4
@@ -104,6 +103,7 @@ jobs:
             android-ccache-
       - name: Host tools
         run: |
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
           sudo apt-get update -q
           # shellcheck disable=SC2086
           sudo apt-get install -y -q --no-install-recommends $BUILD_APT
