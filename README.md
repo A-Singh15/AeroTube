@@ -51,9 +51,7 @@ See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for prerequisites and full instru
 - **Windows**: `build.bat Release`
 
 ## Author
-
-**Aaron Singh** ([AaronS](https://aarons.vercel.app/)) — [GitHub (`A-Singh15`)](https://github.com/A-Singh15) · [X (`@itsaaronsi`)](https://x.com/itsaaronsi) · [aarons.vercel.app](https://aarons.vercel.app/)
-
+Aaron S
 ## License
 
 [BSD 4-Clause](LICENSE)
