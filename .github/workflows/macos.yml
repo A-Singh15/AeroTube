@@ -60,6 +60,9 @@ jobs:
           packaging/macos/check-bundle.sh --launch "$MNT/AeroTube.app" || code=$?
           hdiutil detach -quiet "$MNT"
           exit "$code"
+      - name: Restore Homebrew
+        if: always()
+        run: test ! -e /opt/homebrew-away || sudo mv /opt/homebrew-away /opt/homebrew
       - name: Summary
         run: |
           # the newest minimum macOS of all the Mach-O files in the app (the binary and every bundled library)
@@ -83,6 +86,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --title "AeroTube $GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" --title "AeroTube $GITHUB_REF_NAME" --generate-notes || gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1
           fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber

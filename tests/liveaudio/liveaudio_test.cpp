@@ -1261,7 +1261,7 @@ void testPlayer(const MockServer& srv) {
         CHECK(player.liveTitle().empty() && !titles.empty() && titles.back().empty());
         CHECK(pumpUntil([&] { return !failed.empty(); }, 10000));
         CHECK(!failed.empty() && failed[0].first == "radio:dead" && failed[0].second == ErrorKind::Network);
-        CHECK(error == L"Radyo yayınına bağlanılamadı");
+        CHECK(error == L"Couldn't connect to the radio stream");
         CHECK(pumpUntil([&] { return currentIs("radio:aac") && player.status() == Status::Playing; }, 10000));
         CHECK((started == std::vector<std::string>{"radio:mp3", "radio:dead", "radio:aac"}));
         CHECK(pumpUntil([&] { return player.liveTitle() == L"AAC Title"; }, 6000));
