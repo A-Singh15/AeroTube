@@ -72,7 +72,6 @@ void playInAlbum(const catalog::Track& track, const catalog::Album& album) {
 
 void openSpotifyTrack(const std::string& uri) {
     spotify::Api* api = source::activeApi();
-    if (!api) return;   // openLink() checked the session
     toast(L"Opening link…");
     struct Out {
         catalog::Track track;
@@ -81,10 +80,11 @@ void openSpotifyTrack(const std::string& uri) {
     async(Priority::High, g_linkLife.ref(),
           [api, uri] {
               Out o;
-              o.track = api->track(uri);
+              spotify::Api* s = source::publicSpotifyApi(api, {});
+              o.track = s->track(uri);
               if (!o.track.album.id.empty()) {
                   try {
-                      o.album = api->album(o.track.album.id);
+                      o.album = s->album(o.track.album.id);
                   } catch (const std::exception& e) {
                       ST_LOG_WARN("links", "album of {} not loaded: {}", uri, e.what());
                   }
@@ -334,7 +334,8 @@ const char* linkIcon(const Link& link) {
 }
 
 bool linkNeedsSpotify(const Link& link) {
-    return link.service == Service::Spotify && link.kind != Kind::Unsupported && !source::loggedIn();
+    if (link.service != Service::Spotify || link.kind == Kind::Unsupported || source::loggedIn()) return false;
+    return link.kind == Kind::SpotifyShow || link.kind == Kind::SpotifyUser;
 }
 
 bool openLink(const Link& link) {

@@ -125,24 +125,6 @@ void notifyIfChanged(bool force = false) {
         if (!owner.expired() && fn) fn();
 }
 
-// Worker thread: the Spotify Api for public data - the session's when logged in, else one with the logged-out web
-// player's token (minted on first use, renewed before it expires).
-spotify::Api* publicApi(spotify::Api* session, const CT& ct) {
-    if (session) return session;
-    static std::mutex m;
-    static spotify::Api anon;
-    static int64_t expiresAtMs = 0;
-    std::lock_guard lock(m);
-    const int64_t nowMs = nowUnix() * 1000;
-    if (!anon.hasCredentials() || (expiresAtMs != 0 && nowMs >= expiresAtMs - 120'000)) {
-        const auto token = spotify::fetchAnonymousToken(ct);
-        if (!token.valid()) throw spotify::ApiError(401, "Spotify: no logged-out token");
-        anon.setCredentials(token.accessToken, "");
-        expiresAtMs = token.expiresAtMs;
-    }
-    return &anon;
-}
-
 using NameIds = std::map<std::string, std::pair<std::string, int64_t>>;
 
 // Worker thread: an artist's Spotify URI ("" = none found). A Spotify artist is itself; a MusicBrainz artist goes by its
@@ -228,7 +210,7 @@ void scan() {
         [session = source::activeApi(), artists, known = s.store.spotifyIds, fresh, mbids,
          tomorrow = events::isoDay(releases::localToday() + 1), ct, now] {
             Out o;
-            spotify::Api* api = publicApi(session, ct);
+            spotify::Api* api = source::publicSpotifyApi(session, ct);
             std::string firstUri;
             for (const auto& a : artists) {
                 if (ct.isCancellationRequested()) break;
@@ -384,7 +366,7 @@ void openConcert(const Concert& c, gfx::Point anchor) {
     static Lifetime life;
     const std::string spotifyPage = "https://open.spotify.com/concert/" + spotifyWebId(c.id);
     async(Priority::High, life.ref(),
-          [session = source::activeApi(), id = c.id] { return publicApi(session, {})->concertOffers(id); },
+          [session = source::activeApi(), id = c.id] { return source::publicSpotifyApi(session, {})->concertOffers(id); },
           [spotifyPage, anchor](Result<std::vector<spotify::Api::TicketOffer>> r) {
               if (!r || r->empty()) return openUrl(spotifyPage);
               if (r->size() == 1 || !ctx().window) return openUrl(r->front().url);
@@ -610,7 +592,7 @@ void addArtistConcerts(ui::Column* c, const ArtistPage& page) {
           [session = source::activeApi(), artist = ArtistRef{page.spotifyId.empty() ? page.artist.id : page.spotifyId, page.artist.name},
            known = s.store.spotifyIds, now] {
               Out o;
-              spotify::Api* api = publicApi(session, {});
+              spotify::Api* api = source::publicSpotifyApi(session, {});
               const std::string uri = spotifyUriOf(api, artist, known, o.learned, now, {});
               if (uri.empty()) return o;
               o.entry = events::entryFrom(api->artistPage(uri), now);

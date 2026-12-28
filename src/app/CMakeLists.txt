@@ -227,6 +227,7 @@ target_sources(AeroTube PRIVATE
     Blend.cpp Blend.h
     Blends.cpp Blends.h
     BlendPage.cpp
+    FeaturedPlaylists.cpp FeaturedPlaylists.h
     Smtc.cpp Smtc.h
     Source.cpp Source.h
     Tray.cpp Tray.h

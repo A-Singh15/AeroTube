@@ -79,8 +79,9 @@ std::optional<Track> fetchSong(spotify::Api* api, const preview::Collection& c) 
     case preview::Collection::Kind::Artist: return pickSong(source::artistPage(api, c.id).topTracks, true);
     case preview::Collection::Kind::Playlist:
         if (ytm::isYtmId(c.id)) return pickSong(ytm::playlist(c.id).tracks);
-        if (!api) return std::nullopt;
-        return pickSong(api->playlistTracks(c.id, 0, 20).items);
+        if (source::isSpotifyId(c.id))
+            return pickSong(source::publicSpotifyApi(api, {})->playlistTracks(c.id, 0, 20).items);
+        return std::nullopt;
     case preview::Collection::Kind::Liked:
         if (!api) return std::nullopt;
         return pickSong(api->playlistTracks(spotify::Api::kLikedSongsUri, 0, 20).items);
@@ -363,7 +364,7 @@ bool AppPort::lookup(uint64_t id, const preview::Collection& c) {
         Dispatcher::post([deliver, song] { deliver(song); });
         return true;
     }
-    if ((c.kind == K::Playlist || c.kind == K::Liked) && !api && !ytmList) return false;
+    if (c.kind == K::Liked && !api) return false;
     async(Priority::High, life.ref(), [api, c] { return fetchSong(api, c); },
           [deliver](Result<std::optional<Track>> r) { deliver(r ? *r : std::nullopt); });
     return true;

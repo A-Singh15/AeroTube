@@ -8,7 +8,9 @@
 #include "core/Settings.h"
 #include "core/Utf.h"
 #include "musicbrainz/MusicBrainz.h"
+#include "spotify/Auth.h"
 #include "spotify/Session.h"
+#include "spotify/SpotifyApi.h"
 #include "ui/Window.h"
 #include "ytmusic/YtMusic.h"
 
@@ -17,6 +19,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 
 namespace st::app::source {
@@ -32,6 +35,22 @@ bool isYtmId(const std::string& id) { return ytm::isYtmId(id); }
 bool loggedIn() { return ctx().session && ctx().session->loggedIn(); }
 
 spotify::Api* activeApi() { return loggedIn() ? &ctx().session->api() : nullptr; }
+
+spotify::Api* publicSpotifyApi(spotify::Api* session, const CT& ct) {
+    if (session) return session;
+    static std::mutex m;
+    static spotify::Api anon;
+    static int64_t expiresAtMs = 0;
+    std::lock_guard lock(m);
+    const int64_t nowMs = nowUnix() * 1000;
+    if (!anon.hasCredentials() || (expiresAtMs != 0 && nowMs >= expiresAtMs - 120'000)) {
+        const auto token = spotify::fetchAnonymousToken(ct);
+        if (!token.valid()) throw spotify::ApiError(401, "Spotify: no logged-out token");
+        anon.setCredentials(token.accessToken, "");
+        expiresAtMs = token.expiresAtMs;
+    }
+    return &anon;
+}
 
 Catalog active() {
     if (loggedIn()) return Catalog::Spotify;
@@ -94,13 +113,13 @@ bool ytmCatalog() { return g_ytm; }
 
 catalog::Album album(spotify::Api* api, const std::string& id, const CT& ct) {
     if (isYtmId(id)) return ytm::album(id, ct);
-    if (api && isSpotifyId(id)) return api->album(id, ct);
+    if (isSpotifyId(id)) return publicSpotifyApi(api, ct)->album(id, ct);
     return mb::album(id, ct);
 }
 
 catalog::ArtistPage artistPage(spotify::Api* api, const std::string& id, const CT& ct) {
     if (isYtmId(id)) return ytm::artistPage(id, ct);
-    if (api && isSpotifyId(id)) return api->artistPage(id, ct);
+    if (isSpotifyId(id)) return publicSpotifyApi(api, ct)->artistPage(id, ct);
     return mb::artistPage(id, ct);
 }
 
@@ -126,7 +145,7 @@ std::wstring copyLinkLabel(const std::string& id) {
 std::vector<catalog::Album> artistReleases(spotify::Api* api, const std::string& artistId, catalog::ReleaseGroup group,
                                            const CT& ct) {
     if (isYtmId(artistId)) return ytm::artistReleases(artistId, group, ct);   // its discography pages
-    if (api && isSpotifyId(artistId)) return api->artistReleases(artistId, group, 300, ct);
+    if (isSpotifyId(artistId)) return publicSpotifyApi(api, ct)->artistReleases(artistId, group, 300, ct);
     return {};   // MusicBrainz' artistPage lists every release group already
 }
 

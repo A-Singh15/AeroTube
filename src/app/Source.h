@@ -23,6 +23,9 @@ enum class Catalog { Spotify, MusicBrainz, YouTubeMusic };
 // UI-thread helpers.
 bool loggedIn();               // a Spotify session is active
 spotify::Api* activeApi();     // the logged-in Api, or nullptr; capture this before dispatching to a worker
+// Worker-thread Spotify Api: `session` when logged in, else a shared web-player Api with an anonymous token
+// (minted on first use and renewed before expiry). Throws on failure.
+spotify::Api* publicSpotifyApi(spotify::Api* session, const CT& ct = {});
 Catalog active();              // Spotify while logged in, else the open catalog
 bool ytmMode();                // logged out with YouTube Music as the open catalog
 std::wstring sourceLabel();    // titlebar tag: "SPOTIFY · <name>", "AÇIK KATALOG · MUSICBRAINZ" / "· YOUTUBE MUSIC"

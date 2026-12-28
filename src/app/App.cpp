@@ -20,6 +20,7 @@
 #include "app/CommandPalette.h"
 #include "app/Commands.h"
 #include "app/Display.h"
+#include "app/FeaturedPlaylists.h"
 #include "app/InternetRadio.h"
 #include "app/JamInvite.h"
 #include "app/LinkOpener.h"
@@ -764,6 +765,7 @@ void App::spotifyExpired(const std::string& accountId) {
 void App::onAccountSwitched() {
     if (!shell_) return;
     shell_->sidebar()->refresh();
+    featured::ensureLoaded();
     shell_->playerBar()->sync();
     if (auto* r = ctx().router) {
         switch (r->current().kind) {
@@ -785,7 +787,8 @@ void App::wireSession() {
     session_->subscribe(life_.ref(), [this] {
         const bool now = session_->loggedIn();
         if (shell_) {
-            shell_->sidebar()->refresh();   // playlists come from the session when logged in
+            shell_->sidebar()->refresh();
+    featured::ensureLoaded();   // playlists come from the session when logged in
             shell_->requestLayout();        // the friend activity panel needs a session
         }
         if (now != wasLoggedIn_) {
@@ -946,10 +949,14 @@ void App::showShell() {
     c.library.subscribe(life_.ref(), [this] {
         if (!shell_) return;
         shell_->sidebar()->refresh();
+    featured::ensureLoaded();
         shell_->playerBar()->sync();
         window_->invalidate();
     });
     rulelists::subscribe(life_.ref(), [this] {   // the rule lists' rows (names, counts, covers)
+        if (shell_) shell_->sidebar()->refresh();
+    });
+    featured::subscribe(life_.ref(), [this] {
         if (shell_) shell_->sidebar()->refresh();
     });
     if (player_) wirePlayer();
@@ -975,6 +982,7 @@ void App::showShell() {
         options_.route == "connect")
         shell_->setConnect(true);
     shell_->sidebar()->refresh();
+    featured::ensureLoaded();
     // The friend activity panel as it was left (it shows once a Spotify session is there).
     if (Settings::get().friendActivityOpen || options_.route == "friends") shell_->setFriendsOpen(true);
     if (options_.route == "jam") shell_->setJamOpen(true);   // dev: the "Birlikte dinle" panel

@@ -3,6 +3,7 @@
 // playlists (playlists paged the same way, read-only) and MusicBrainz / the local library otherwise (see Source.h).
 #include "app/CollapsingHeader.h"
 #include "app/DownloadSync.h"
+#include "app/FeaturedPlaylists.h"
 #include "app/HomeCustomize.h"
 #include "app/MaxCheck.h"
 #include "app/PageWidgets.h"
@@ -336,10 +337,11 @@ class CollectionPage : public ScrollPage {
 public:
     CollectionPage(Kind kind, std::string id, bool autoplay) : kind_(kind), id_(std::move(id)), autoplay_(autoplay) {
         enableCollapse();   // the header collapses into a compact bar (app/CollapsingHeader)
-        // Spotify sources: any album/playlist whose id is a spotify: URI, and Liked Songs while logged in.
+        // Spotify sources: any album/playlist whose id is a spotify: URI (logged-in session or anonymous web player),
+        // and Liked Songs while logged in.
         api_ = source::activeApi();
-        spotifyMode_ = api_ && ((kind_ == Kind::Liked) || (kind_ != Kind::Album && source::isSpotifyId(id_)) ||
-                                (kind_ == Kind::Album && source::isSpotifyId(id_)));
+        spotifyMode_ = (api_ && kind_ == Kind::Liked) ||
+                       ((kind_ == Kind::Playlist || kind_ == Kind::Album) && source::isSpotifyId(id_));
         // A YouTube Music playlist: read-only, paged like a Spotify one (whatever the active catalog).
         ytmMode_ = kind_ == Kind::Playlist && source::isYtmId(id_);
         if (kind_ == Kind::Album) {
@@ -432,7 +434,8 @@ private:
         async(Priority::High, life_.ref(),
               [api, uri, liked] {
                   First f;
-                  f.page = api->playlistTracks(uri, 0, 100, {}, liked ? nullptr : &f.meta, liked ? nullptr : &f.owner);
+                  spotify::Api* s = source::publicSpotifyApi(api, {});
+                  f.page = s->playlistTracks(uri, 0, 100, {}, liked ? nullptr : &f.meta, liked ? nullptr : &f.owner);
                   return f;
               },
               [this, liked, gen](Result<First> r) {
@@ -457,15 +460,16 @@ private:
                       m.description = toWide(r->meta.description);
                       m.owner = toWide(r->owner);
                       m.images = r->meta.images;
+                      if (featured::isFeatured(uri_)) featured::noteLoaded(uri_, r->meta, r->owner, r->page.total);
                   }
                   m.total = r->page.total;
                   total_ = r->page.total;
                   // Raw server rows consumed (episodes are skipped by the parser but still take an offset).
                   loadedOffset_ = r->page.nextOffset >= 0 ? r->page.nextOffset : static_cast<int>(r->page.items.size());
                   loading_ = false;
-                  // Edit rights come from the playlist itself (currentUserCapabilities), not from the library.
-                  editable_ = !liked && r->meta.editable;
-                  owned_ = !liked && r->meta.owned;
+                  // Edit rights come from the playlist itself (currentUserCapabilities), only while signed into Spotify.
+                  editable_ = !liked && source::loggedIn() && r->meta.editable;
+                  owned_ = !liked && source::loggedIn() && r->meta.owned;
                   build(m);
                   if (editable_) table_->setPlaylistId(uri_);   // enables "Bu çalma listesinden kaldır"
                   table_->setTracks(r->page.items);
@@ -488,7 +492,8 @@ private:
         const int offset = loadedOffset_;
         spotify::Api* api = api_;
         const int gen = gen_, pageGen = pageGen_;
-        async(Priority::Low, life_.ref(), [api, uri, offset] { return api->playlistTracks(uri, offset, 100, {}); },
+        async(Priority::Low, life_.ref(),
+              [api, uri, offset] { return source::publicSpotifyApi(api, {})->playlistTracks(uri, offset, 100, {}); },
               [this, gen, pageGen, offset](Result<catalog::Page<Track>> r) {
                   if (gen != gen_ || pageGen != pageGen_) return;   // the list was reloaded / edited meanwhile
                   loading_ = false;

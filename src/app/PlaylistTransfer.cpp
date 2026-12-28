@@ -893,7 +893,8 @@ void listTracks(What what, const std::string& id, const std::string& name,
     // Spotify / YouTube Music lists and albums: fetched in full on a worker.
     spotify::Api* api = source::activeApi();
     const bool ytmList = what == What::Playlist && source::isYtmId(id);
-    if (what != What::Album && !ytmList && !api) {
+    const bool publicSpotify = (what == What::Playlist || what == What::Album) && source::isSpotifyId(id);
+    if (what != What::Album && !ytmList && !publicSpotify && !api) {
         toast(L"You're not connected to Spotify", true);
         return;
     }
@@ -909,7 +910,7 @@ void listTracks(What what, const std::string& id, const std::string& name,
                     if (t.album.name.empty()) t.album = {album.id, album.name, album.images};
                 return album.tracks;
             }
-            return spotifyTracks(api, uri, ct);
+            return spotifyTracks(source::publicSpotifyApi(api, ct), uri, ct);
         },
         [name, use = std::move(use)](Result<std::vector<Track>> r) {
             if (!r) {

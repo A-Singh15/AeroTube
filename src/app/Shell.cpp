@@ -10,6 +10,7 @@
 #include "app/ContentFilter.h"
 #include "app/DownloadSync.h"
 #include "app/DroppedFiles.h"
+#include "app/FeaturedPlaylists.h"
 #include "app/InternetRadio.h"
 #include "app/LyricsFullscreen.h"
 #include "app/NowPlaying.h"
@@ -639,11 +640,49 @@ void Sidebar::refresh() {
         items_.emplace_back(b, route);
         return b;
     };
+    featured::ensureLoaded();
+    auto addSpotifyRow = [&](const catalog::Playlist& p, int depth, bool allowEdit) {
+        const bool liked = p.id == spotify::Api::kLikedSongsUri;
+        const Route route = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, p.id};
+        auto* b = addItem(toWide(p.name), p.countKnown ? p.totalTracks : -1, route, depth);
+        b->setArt(p.images, liked);
+        const std::string id = p.id;
+        const std::wstring name = toWide(p.name);
+        const bool editable = allowEdit && !liked && p.editable;
+        const bool owned = allowEdit && p.owned;
+        const sync::Target offline{liked ? sync::Kind::Liked : sync::Kind::Playlist, id, p.name, p.images};
+        b->onContext = [id, name, liked, editable, owned, offline](const ui::MouseEvent& e) {
+            const Route r = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, id};
+            Route rp = r;
+            rp.id += "#play";
+            std::vector<ui::MenuItem> items{
+                {L"Open", "arrow-up-right", L"", [r] { ctx().router->navigate(r); }},
+                {L"Play", "play", L"", [rp] { ctx().router->navigate(rp); }},
+                sync::menuItem(offline),
+                transfer::exportMenuItem(liked ? transfer::What::Liked : transfer::What::Playlist, id, toUtf8(name))};
+            // Editable Spotify playlists (owned or collaborative): details (owner only) / delete (unfollow).
+            if (editable) {
+                items.push_back(ui::MenuItem::sep());
+                if (owned)
+                    items.push_back({L"Edit details", "edit", L"", [id] {
+                                         const auto* s = ctx().session;
+                                         if (const auto* pl = s ? s->findPlaylist(id) : nullptr)
+                                             editPlaylistDetails(id, toWide(pl->name), toWide(pl->description), pl->images);
+                                     }});
+                ui::MenuItem del{owned ? L"Delete" : L"Remove from Your Library", "trash", L"",
+                                 [id, name] { confirmDeletePlaylist(id, name); }};
+                del.destructive = true;
+                items.push_back(std::move(del));
+            }
+            ui::Menu::open(ctx().window, e.windowPos, std::move(items));
+        };
+    };
     if (source::loggedIn()) {
         // Logged in: the user's Spotify playlists (Liked Songs is the pseudo-playlist first), in their folders.
         const auto& lib = ctx().session->library();
         const auto& open = Settings::get().expandedFolders;
         const auto expanded = [&open](const std::string& id) { return std::find(open.begin(), open.end(), id) != open.end(); };
+        std::unordered_set<std::string> seen;
         for (const auto& row : spotify::treeRows(lib.playlists, lib.tree, expanded)) {
             if (row.folder) {
                 const auto& f = lib.tree.folders[row.index];
@@ -666,40 +705,11 @@ void Sidebar::refresh() {
                 continue;
             }
             const auto& p = lib.playlists[row.index];
-            const bool liked = p.id == spotify::Api::kLikedSongsUri;
-            const Route route = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, p.id};
-            auto* b = addItem(toWide(p.name), p.countKnown ? p.totalTracks : -1, route, row.depth);
-            b->setArt(p.images, liked);
-            const std::string id = p.id;
-            const std::wstring name = toWide(p.name);
-            const bool editable = !liked && p.editable, owned = p.owned;
-            const sync::Target offline{liked ? sync::Kind::Liked : sync::Kind::Playlist, id, p.name, p.images};
-            b->onContext = [id, name, liked, editable, owned, offline](const ui::MouseEvent& e) {
-                const Route r = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, id};
-                Route rp = r;
-                rp.id += "#play";
-                std::vector<ui::MenuItem> items{
-                    {L"Open", "arrow-up-right", L"", [r] { ctx().router->navigate(r); }},
-                    {L"Play", "play", L"", [rp] { ctx().router->navigate(rp); }},
-                    sync::menuItem(offline),
-                    transfer::exportMenuItem(liked ? transfer::What::Liked : transfer::What::Playlist, id, toUtf8(name))};
-                // Editable Spotify playlists (owned or collaborative): details (owner only) / delete (unfollow).
-                if (editable) {
-                    items.push_back(ui::MenuItem::sep());
-                    if (owned)
-                        items.push_back({L"Edit details", "edit", L"", [id] {
-                                             const auto* s = ctx().session;
-                                             if (const auto* pl = s ? s->findPlaylist(id) : nullptr)
-                                                 editPlaylistDetails(id, toWide(pl->name), toWide(pl->description), pl->images);
-                                         }});
-                    ui::MenuItem del{owned ? L"Delete" : L"Remove from Your Library", "trash", L"",
-                                     [id, name] { confirmDeletePlaylist(id, name); }};
-                    del.destructive = true;
-                    items.push_back(std::move(del));
-                }
-                ui::Menu::open(ctx().window, e.windowPos, std::move(items));
-            };
+            seen.insert(p.id);
+            addSpotifyRow(p, row.depth, true);
         }
+        for (const auto& fp : featured::playlists())
+            if (!seen.contains(fp.id)) addSpotifyRow(fp, 0, false);
     } else {
         auto& lib = ctx().library;
         auto* liked = addItem(L"Liked Songs", static_cast<int>(lib.liked().size()), {RouteKind::Liked});
@@ -712,6 +722,7 @@ void Sidebar::refresh() {
                             transfer::exportMenuItem(transfer::What::Liked, sync::kLocalLikedId,
                                                      toUtf8(L"Liked Songs"))});
         };
+        for (const auto& fp : featured::playlists()) addSpotifyRow(fp, 0, false);
         for (const auto& p : lib.playlists()) {
             auto* b = addItem(toWide(p.name), p.totalTracks, {RouteKind::Playlist, p.id});
             b->setArt(p.images, false);

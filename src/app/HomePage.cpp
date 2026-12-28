@@ -12,6 +12,7 @@
 #include "app/AudiobookUi.h"
 #include "app/Audiobooks.h"
 #include "app/ContentFilter.h"
+#include "app/FeaturedPlaylists.h"
 #include "app/HomeWidgets.h"
 #include "app/InternetRadio.h"
 #include "app/LibraryView.h"
@@ -85,7 +86,9 @@ Route playing(Route r) {
 // song). Nothing when it is not known here (a playlist since deleted, an album only ever heard elsewhere).
 
 const Playlist* findPlaylist(const std::string& id) {
-    if (source::loggedIn()) return ctx().session->findPlaylist(id);
+    if (source::loggedIn())
+        if (const auto* p = ctx().session->findPlaylist(id)) return p;
+    if (const auto* p = featured::find(id)) return p;
     return ctx().library.playlist(id);
 }
 
@@ -320,6 +323,8 @@ std::vector<Item> quickItems(const std::string& skip) {
             if (const auto e = lib.entries.find(p.id); e != lib.entries.end() && e->second.pinned) push(playlistItem(p.id));
     }
     for (const auto& [context, at] : libraryRecents().newest(24)) push(resolveContext(context));
+    featured::ensureLoaded();
+    for (const auto& fp : featured::playlists()) push(playlistItem(fp.id));
     if (spotify) {
         for (const auto& p : ctx().session->library().playlists) push(playlistItem(p.id));
     } else {
@@ -356,6 +361,31 @@ void addTop(ui::Column* c, std::wstring meta1, std::wstring meta2) {
         c->setSpacingBefore(grid, gfx::metrics::cardGap + 4);
     }
     (void)hero;
+}
+
+void addHomePlaylistCard(ui::Widget* row, const Playlist& p) {
+    const bool liked = p.id == spotify::Api::kLikedSongsUri;
+    const std::wstring sub = p.countKnown ? i18n::plural(L"{} song", L"{} songs", p.totalTracks)
+                             : !p.ownerName.empty() ? toWide(p.ownerName)
+                                                    : std::wstring(L"Playlist");
+    auto* card = row->add<MediaCard>(toWide(p.name), sub, p.images, MediaCard::Shape::Square, Placeholder::Playlist);
+    const Route open = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, p.id};
+    card->previewTarget = preview::collectionTarget(open, toWide(p.name), p.images);
+    card->onOpen = [open] { ctx().router->navigate(open); };
+    card->onPlay = [play = playing(open)] { ctx().router->navigate(play); };
+    card->onContext = home::cardMenu(liked ? "liked" : "playlist", p.id, p.name, p.images);
+}
+
+void fillFeaturedShelf(ui::Column* host) {
+    featured::ensureLoaded();
+    const auto& list = featured::playlists();
+    if (list.empty()) return;
+    ui::Widget* row = home::addShelf(host, L"Featured playlists", std::to_wstring(list.size()), L"Show all",
+                                     go({RouteKind::Library}));
+    for (const auto& fp : list) {
+        const Playlist* live = findPlaylist(fp.id);
+        addHomePlaylistCard(row, live ? *live : fp);
+    }
 }
 
 // ---- Spotify's personalized shelves ----------------------------------------------------------------------------------
@@ -731,6 +761,22 @@ public:
         home::subscribeEditing(life_.ref(), [this] { editingChanged(); });
         // ...and when the concerts / announced releases change (app/ArtistEventsUi: a scan, the cities).
         subscribeArtistEvents(life_.ref(), [this] { reload(); });
+        featured::subscribe(life_.ref(), [this] {
+            if (source::loggedIn()) {
+                buildSpotify();
+                return;
+            }
+            if (topHost_) {
+                topHost_->clearChildren();
+                addTop(topHost_, topMeta1_, topMeta2_);
+            }
+            if (featuredHost_) {
+                featuredHost_->clearChildren();
+                fillFeaturedShelf(featuredHost_);
+            }
+            if (sections_) sections_->arrange();
+            scroll_->contentChanged();
+        });
         reload();
     }
     ~HomePage() override { home::setEditing(false); }   // editing ends with the page
@@ -854,6 +900,8 @@ private:
     void showHomeSkeleton() {
         built_ = false;
         dropCatalog();
+        topHost_ = nullptr;
+        featuredHost_ = nullptr;
         sections_ = nullptr;
         auto* c = resetContent();
         c->add<home::Greeting>(todayLabel(), L"SPOTIFY");
@@ -885,15 +933,21 @@ private:
             return;
         }
         dropCatalog();
+        topHost_ = nullptr;
+        featuredHost_ = nullptr;
         sections_ = nullptr;
         auto* c = resetContent();
         std::wstring meta = L"SPOTIFY";
         if (snap.loaded)
             meta += L" · " + i18n::plural(L"{} playlist", L"{} playlists", snap.playlists.size()) + L" · " +
                     toUpperTr(i18n::plural(L"{} album", L"{} albums", snap.albums.size()));   // two counts: one plural each
-        addTop(c, todayLabel(), meta);
+        buildTop(c, todayLabel(), meta);
         // The sections (Ana sayfayı düzenle orders and hides them): Sabitlenenler and the support card first.
         auto* s = beginSections(c);
+
+        // --- Featured playlists (always surfaced regardless of login state).
+        featuredHost_ = s->add("featured", L"Featured playlists");
+        fillFeaturedShelf(featuredHost_);
 
         // --- Yeni çıkanlar: new releases of followed artists from the last two weeks (when there are any).
         addNewReleasesShelf(s->add("new-releases", L"New releases"), home::shelfRow);
@@ -928,18 +982,7 @@ private:
             ui::Widget* row = home::addShelf(s->add("playlists", L"Your playlists"), L"Your playlists",
                                              std::to_wstring(snap.playlists.size()),
                                              L"Show all", go({RouteKind::Library}));
-            for (const auto& p : snap.playlists) {
-                const bool liked = p.id == spotify::Api::kLikedSongsUri;
-                const std::wstring sub = p.countKnown ? i18n::plural(L"{} song", L"{} songs", p.totalTracks)
-                                         : !p.ownerName.empty() ? toWide(p.ownerName)
-                                                                : std::wstring(L"Playlist");
-                auto* card = row->add<MediaCard>(toWide(p.name), sub, p.images, MediaCard::Shape::Square, Placeholder::Playlist);
-                const Route open = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, p.id};
-                card->previewTarget = preview::collectionTarget(open, toWide(p.name), p.images);
-                card->onOpen = [open] { ctx().router->navigate(open); };
-                card->onPlay = [play = playing(open)] { ctx().router->navigate(play); };
-                card->onContext = home::cardMenu(liked ? "liked" : "playlist", p.id, p.name, p.images);
-            }
+            for (const auto& p : snap.playlists) addHomePlaylistCard(row, p);
         }
 
         // --- Kaydettiğin albümler.
@@ -971,12 +1014,14 @@ private:
     // listeler, the local playlists), the MusicBrainz / ListenBrainz sections under them as placeholders until load()
     // fills them in.
     void buildLocal() {
+        topHost_ = nullptr;
+        featuredHost_ = nullptr;
         sections_ = nullptr;
         auto* c = resetContent();
         auto& lib = ctx().library;
-        addTop(c, todayLabel(),
-               toUpperTr(i18n::plural(L"{} playlist", L"{} playlists", lib.playlists().size())) + L" · " +
-                   toUpperTr(i18n::plural(L"{} liked song", L"{} liked songs", lib.liked().size())));
+        buildTop(c, todayLabel(),
+                 toUpperTr(i18n::plural(L"{} playlist", L"{} playlists", lib.playlists().size())) + L" · " +
+                     toUpperTr(i18n::plural(L"{} liked song", L"{} liked songs", lib.liked().size())));
         auto* s = beginSections(c);
 
         // --- Dev (AEROTUBE_SPOTIFY_DEMO): the social shelf and Spotify's shelves from the fixtures.
@@ -989,6 +1034,10 @@ private:
 
         // --- Son çalınanlar (local history).
         addRecentShelf(s->add("recent", L"Recently played"));
+
+        // --- Featured playlists (always shown even without Spotify login).
+        featuredHost_ = s->add("featured", L"Featured playlists");
+        fillFeaturedShelf(featuredHost_);
 
         // --- Senin için listeler.
         smart::addSection(s->add("smart", L"Made for you"), home::shelfRow);
@@ -1005,15 +1054,7 @@ private:
                 liked->onPlay = [] { ctx().router->navigate({RouteKind::Liked, "#play"}); };
                 liked->onContext = home::cardMenu("liked", {}, {}, {});
             }
-            for (const auto& p : lib.playlists()) {
-                auto* card = row->add<MediaCard>(toWide(p.name), i18n::plural(L"{} song", L"{} songs", p.totalTracks), p.images,
-                                                 MediaCard::Shape::Square, Placeholder::Playlist);
-                const std::string id = p.id;
-                card->previewTarget = preview::collectionTarget({RouteKind::Playlist, id}, toWide(p.name), p.images);
-                card->onOpen = [id] { ctx().router->navigate({RouteKind::Playlist, id}); };
-                card->onPlay = [id] { ctx().router->navigate({RouteKind::Playlist, id + "#play"}); };
-                card->onContext = home::cardMenu("playlist", id, p.name, p.images);
-            }
+            for (const auto& p : lib.playlists()) addHomePlaylistCard(row, p);
         }
 
         // --- The open catalog's sections: placeholders until they arrive.
@@ -1202,12 +1243,22 @@ private:
         });
     }
 
+    void buildTop(ui::Column* c, std::wstring meta1, std::wstring meta2) {
+        topMeta1_ = std::move(meta1);
+        topMeta2_ = std::move(meta2);
+        topHost_ = c->add<ui::Column>(gfx::metrics::sectionGap);
+        addTop(topHost_, topMeta1_, topMeta2_);
+    }
+
     // The logged-out page's open catalog part goes with a rebuild into the logged-in page.
     void dropCatalog() {
         netLife_.renew();
         netOpen_ = false;
     }
 
+    ui::Column* topHost_ = nullptr;
+    ui::Column* featuredHost_ = nullptr;
+    std::wstring topMeta1_, topMeta2_;
     home::Sections* sections_ = nullptr;   // the movable sections of the current build (app/HomeCustomize)
     std::vector<std::string> skipped_;     // hidden sections whose data was not fetched
     bool netOpen_ = false;        // logged out: the open catalog's sections (group "net") are on the page

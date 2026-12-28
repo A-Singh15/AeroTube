@@ -4,6 +4,7 @@
 #include "app/BrowseWidgets.h"
 #include "app/CollapsingHeader.h"
 #include "app/DownloadSync.h"
+#include "app/FeaturedPlaylists.h"
 #include "app/GenreLookup.h"
 #include "app/Genres.h"
 #include "app/LibrarySort.h"
@@ -100,6 +101,7 @@ public:
         rebuild();
         ctx().library.subscribe(libLife_.ref(), [this] { refreshItems(); });
         if (ctx().session) ctx().session->subscribe(libLife_.ref(), [this] { refreshItems(); });
+        featured::subscribe(libLife_.ref(), [this] { refreshItems(); });
         rulelists::subscribe(libLife_.ref(), [this] { refreshItems(); });   // Kurallı listeler' cards
         sync::subscribe(libLife_.ref(), [this] {   // the "downloaded" marks
             if (view_) view_->invalidate();
@@ -529,39 +531,49 @@ private:
             return s;
         };
         const std::wstring playlistWord = L"Playlist";
-        if (tab_ == 0 && snap) {
-            for (const auto& p : snap->playlists) {
-                const bool liked = p.id == spotify::Api::kLikedSongsUri;
-                const std::string context = liked ? std::string("liked") : "playlist:" + p.id;
-                const auto* e = entryOf(p.id);
-                libview::Signals s = signals(context, e);
-                if (!s.added) s.added = p.createdAt;   // created here before the next reload
-                libview::Item it;
-                it.id = p.id;
-                it.name = toWide(p.name);
-                it.creator = toWide(p.ownerName);
+        if (tab_ == 0) featured::ensureLoaded();
+        auto addSpotifyPlaylist = [&](const spotify::Playlist& p, bool fromSnap) {
+            const bool liked = p.id == spotify::Api::kLikedSongsUri;
+            const std::string context = liked ? std::string("liked") : "playlist:" + p.id;
+            const auto* e = fromSnap ? entryOf(p.id) : nullptr;
+            libview::Signals s = signals(context, e);
+            if (!s.added) s.added = p.createdAt;   // created here before the next reload
+            libview::Item it;
+            it.id = p.id;
+            it.name = toWide(p.name);
+            it.creator = toWide(p.ownerName);
+            if (fromSnap && snap)
                 if (const auto f = snap->tree.folderOf.find(p.id); f != snap->tree.folderOf.end()) it.folder = f->second;
-                it.recent = libview::recentsTime(s);
-                it.added = s.added;
-                // Without libraryV3's pins Liked Songs stays on top, as it always did.
-                it.pinned = snap->entries.empty() ? liked : (e && e->pinned);
-                const std::wstring count = p.countKnown ? i18n::plural(L"{} song", L"{} songs", p.totalTracks) : std::wstring();
-                LibraryCell cell;
-                cell.key = p.id;
-                cell.title = it.name;
-                // No count from Spotify (e.g. "Your Episodes"): the owner instead of a misleading "0 şarkı".
-                cell.gridSubtitle = !count.empty() ? count : !p.ownerName.empty() ? toWide(p.ownerName) : playlistWord;
-                cell.listSubtitle = joinDot({playlistWord, toWide(p.ownerName), count});
-                cell.images = p.images;
-                cell.likedTile = liked;
-                cell.pinned = it.pinned;
-                cell.context = context;
-                const Route open = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, p.id};
-                cell.drop = open;
-                const sync::Target offline = liked ? sync::likedTarget() : sync::Target{sync::Kind::Playlist, p.id, p.name, {}};
-                cell.syncId = offline.id;
-                add(std::move(it), std::move(cell), {open, Act::Menu::Playlist, offline});
+            it.recent = libview::recentsTime(s);
+            it.added = s.added;
+            // Without libraryV3's pins Liked Songs stays on top, as it always did.
+            it.pinned = (fromSnap && snap && snap->entries.empty()) ? liked : (e && e->pinned);
+            const std::wstring count = p.countKnown ? i18n::plural(L"{} song", L"{} songs", p.totalTracks) : std::wstring();
+            LibraryCell cell;
+            cell.key = p.id;
+            cell.title = it.name;
+            // No count from Spotify (e.g. "Your Episodes"): the owner instead of a misleading "0 şarkı".
+            cell.gridSubtitle = !count.empty() ? count : !p.ownerName.empty() ? toWide(p.ownerName) : playlistWord;
+            cell.listSubtitle = joinDot({playlistWord, toWide(p.ownerName), count});
+            cell.images = p.images;
+            cell.likedTile = liked;
+            cell.pinned = it.pinned;
+            cell.context = context;
+            const Route open = liked ? Route{RouteKind::Liked} : Route{RouteKind::Playlist, p.id};
+            cell.drop = open;
+            const sync::Target offline = liked ? sync::likedTarget() : sync::Target{sync::Kind::Playlist, p.id, p.name, {}};
+            cell.syncId = offline.id;
+            add(std::move(it), std::move(cell), {open, Act::Menu::Playlist, offline});
+        };
+        if (tab_ == 0 && snap) {
+            std::unordered_set<std::string> seen;
+            for (const auto& p : snap->playlists) {
+                seen.insert(p.id);
+                addSpotifyPlaylist(p, true);
             }
+            if (folder_.empty())
+                for (const auto& fp : featured::playlists())
+                    if (!seen.contains(fp.id)) addSpotifyPlaylist(fp, false);
             for (const auto& f : snap->tree.folders) {
                 const auto* e = entryOf("folder:" + f.id);
                 libview::Item it;
@@ -600,6 +612,7 @@ private:
                 cell.syncId = offline.id;
                 add(std::move(it), std::move(cell), {Route{RouteKind::Liked}, Act::Menu::Playlist, offline});
             }
+            for (const auto& fp : featured::playlists()) addSpotifyPlaylist(fp, false);
             for (const auto& p : lib.playlists()) {
                 const std::string context = "playlist:" + p.id;
                 libview::Signals s;
